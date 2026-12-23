@@ -100,9 +100,19 @@ def _research(cur) -> dict:
     }
 
 
-def _arguments() -> dict:
-    # Arguments have no tables yet; the research and argument screens are a later milestone.
-    return {"available": False, "items": []}
+def _arguments(cur) -> dict:
+    items = _rows(
+        cur,
+        """
+        SELECT a.argument_id, a.case_id, c.name AS case_name, a.version_id, a.side,
+               a.title, a.support_label, a.impact_status, a.insufficient_material, a.updated_at
+        FROM case_arguments a JOIN cases c ON c.case_id = a.case_id
+        ORDER BY a.impact_status IN ('compromised', 'weakened') DESC, a.updated_at DESC
+        LIMIT %s
+        """,
+        (PANEL_ROWS,),
+    )
+    return {"available": True, "items": items}
 
 
 def _users_and_invitations(cur) -> dict:
@@ -174,7 +184,7 @@ def dashboard(user: CurrentUser = Depends(current_user)) -> dict:
             panels["processing"] = _processing(cur)
         if user.role in ("senior", "junior"):
             panels["research"] = _research(cur)
-            panels["arguments"] = _arguments() | {"can_decide": user.role == "senior"}
+            panels["arguments"] = _arguments(cur) | {"can_decide": user.role == "senior"}
     return {"role": user.role, "panels": panels}
 
 

@@ -15,6 +15,8 @@ from backend.api.errors import ApiError, not_found
 from backend.api.fields import Email, Role
 from backend.api.session import CurrentUser, require_admin
 from backend.db.connection import db_session
+from backend.research.budgets import ResearchBudgetRepository
+from backend.research.schemas import ResearchBudgetUpdate
 
 router = APIRouter(prefix="/admin")
 
@@ -394,3 +396,125 @@ def usage(month: date | None = None, admin: CurrentUser = Depends(require_admin)
         report["months"] = cur.fetchall()
     report["month"] = start.date().isoformat()[:7]
     return report
+
+
+_budget_repo = ResearchBudgetRepository()
+
+
+def _admin_case_exists(cur, case_id: str) -> bool:
+    cur.execute("SELECT 1 FROM admin_list_cases() WHERE case_id = %s", (case_id,))
+    return cur.fetchone() is not None
+
+
+@router.get("/research-budgets")
+def get_research_budgets(admin: CurrentUser = Depends(require_admin)) -> dict:
+    """Return global default research budget and all per-case overrides (FR-45, NFR-12)."""
+    default_budget = _budget_repo.get_default_budget(user_id=admin.id)
+    with _admin_db(admin) as conn, conn.cursor(row_factory=dict_row) as cur:
+        cur.execute(
+            """
+            SELECT setting_id, case_id, max_steps, max_tokens, max_cost_usd, updated_by, updated_at
+            FROM research_budget_settings
+            WHERE case_id IS NOT NULL
+            ORDER BY updated_at DESC, case_id ASC
+            """
+        )
+        overrides = [
+            {
+                **r,
+                "max_cost_usd": str(r["max_cost_usd"]),
+                "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
+            }
+            for r in cur.fetchall()
+        ]
+    return {
+        "default": default_budget.model_dump(mode="json"),
+        "overrides": overrides,
+    }
+
+
+@router.put("/research-budgets")
+def update_default_research_budget(
+    request: Request,
+    body: ResearchBudgetUpdate,
+    admin: CurrentUser = Depends(require_admin),
+) -> dict:
+    """Update global default max steps, max tokens, and max cost per research task (FR-45)."""
+    updated = _budget_repo.update_default_budget(body, admin_user_id=admin.id)
+    with _admin_db(admin) as conn, conn.cursor() as cur:
+        audit(
+            cur,
+            request,
+            "admin.research_budget.update",
+            actor_id=admin.id,
+            target_type="research_budget",
+            target_id="default",
+        )
+    return updated.model_dump(mode="json")
+
+
+@router.get("/research-budgets/{case_id}")
+def get_case_research_budget(case_id: str, admin: CurrentUser = Depends(require_admin)) -> dict:
+    """Return effective research budget and whether a per-case override is set."""
+    with _admin_db(admin) as conn, conn.cursor(row_factory=dict_row) as cur:
+        if not _admin_case_exists(cur, case_id):
+            raise not_found("Case")
+        cur.execute(
+            "SELECT 1 FROM research_budget_settings WHERE case_id = %s",
+            (case_id,),
+        )
+        has_override = cur.fetchone() is not None
+    effective = _budget_repo.get_effective_budget(case_id, user_id=admin.id)
+    return {
+        "case_id": case_id,
+        "has_override": has_override,
+        "budget": effective.model_dump(mode="json"),
+    }
+
+
+@router.put("/research-budgets/{case_id}")
+def set_case_research_budget(
+    request: Request,
+    case_id: str,
+    body: ResearchBudgetUpdate,
+    admin: CurrentUser = Depends(require_admin),
+) -> dict:
+    """Set or update a per-case research budget override (FR-45, NFR-12)."""
+    with _admin_db(admin) as conn, conn.cursor() as cur:
+        if not _admin_case_exists(cur, case_id):
+            raise not_found("Case")
+    updated = _budget_repo.set_case_budget(case_id, body, admin_user_id=admin.id)
+    with _admin_db(admin) as conn, conn.cursor() as cur:
+        audit(
+            cur,
+            request,
+            "admin.research_budget.update",
+            actor_id=admin.id,
+            target_type="research_budget",
+            target_id=updated.setting_id,
+            case_id=case_id,
+        )
+    return updated.model_dump(mode="json")
+
+
+@router.delete("/research-budgets/{case_id}", status_code=204)
+def delete_case_research_budget(
+    request: Request,
+    case_id: str,
+    admin: CurrentUser = Depends(require_admin),
+) -> None:
+    """Clear a per-case research budget override so the case uses global defaults."""
+    deleted = _budget_repo.clear_case_budget(case_id, admin_user_id=admin.id)
+    if not deleted:
+        raise not_found("Case research budget override")
+    with _admin_db(admin) as conn, conn.cursor() as cur:
+        audit(
+            cur,
+            request,
+            "admin.research_budget.delete",
+            actor_id=admin.id,
+            target_type="research_budget",
+            target_id=f"case:{case_id}",
+            case_id=case_id,
+        )
+
