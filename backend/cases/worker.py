@@ -63,8 +63,10 @@ class CaseDocumentProcessor:
         render_dpi: int | None = None,
         min_text_chars: int | None = None,
         chunk_config: ChunkingConfig | None = None,
+        user_id: str | None = None,
     ) -> None:
-        self.repo = repo or CaseRepository()
+        self.repo = repo or CaseRepository(user_id=user_id)
+        self._user_id = user_id if user_id is not None else getattr(self.repo, "_user_id", None)
         self.ocr_backend = ocr_backend
         self.embedder = embedder
         self.confidence_threshold = confidence_threshold
@@ -100,6 +102,7 @@ class CaseDocumentProcessor:
                 confidence_threshold=self.confidence_threshold,
                 render_dpi=self.render_dpi,
                 min_text_chars=self.min_text_chars,
+                user_id=self._user_id,
             )
             stats = _compute_ocr_summary(pages)
             # Persist OCR stats before indexing so legal_documents.ocr_quality matches.
@@ -119,6 +122,7 @@ class CaseDocumentProcessor:
                 doc_id,
                 embedder=self.embedder,
                 cfg=self.chunk_config,
+                user_id=self._user_id,
             )
             final_status = "needs_review" if stats["any_needs_review"] else "done"
             updated = self.repo.update_document_status(
@@ -194,6 +198,7 @@ class CaseDocumentProcessor:
             corrected_text,
             corrected_by=corrected_by,
             clear_review_flag=clear_review_flag,
+            user_id=self._user_id,
         )
         index_case_document(
             self.repo,
@@ -201,8 +206,9 @@ class CaseDocumentProcessor:
             doc_id,
             embedder=self.embedder,
             cfg=self.chunk_config,
+            user_id=self._user_id,
         )
-        all_pages = list_document_pages(case_id, doc_id)
+        all_pages = list_document_pages(case_id, doc_id, user_id=self._user_id)
         stats = _compute_ocr_summary(all_pages)
         new_status = "needs_review" if stats["any_needs_review"] else "done"
         doc = self.repo.update_document_status(

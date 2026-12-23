@@ -176,10 +176,14 @@ def _is_doc_uploaded(filename_tokens: list[set[str]], doc_types: set[str], keywo
 class GapDetector:
     """Deterministically detects unuploaded referenced documents and legal-element gaps (FR-39)."""
 
-    def detect_gaps(self, case_id: str) -> GapDetectionResult:
-        t0 = time.perf_counter()
+    def __init__(self, *, user_id: str | None = None) -> None:
+        self._user_id = user_id
 
-        with db_session(case_id=case_id) as conn:
+    def detect_gaps(self, case_id: str, *, user_id: str | None = None) -> GapDetectionResult:
+        t0 = time.perf_counter()
+        scoped_uid = user_id if user_id is not None else self._user_id
+
+        with db_session(case_id=case_id, user_id=scoped_uid) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute("SELECT * FROM cases WHERE case_id = %s", (case_id,))
                 case_row = cur.fetchone()
@@ -435,7 +439,7 @@ class GapDetector:
                     )
 
         # 3. Persist atomically under forced RLS.
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=scoped_uid) as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM case_gaps WHERE case_id = %s", (case_id,))
                 for g in gaps:

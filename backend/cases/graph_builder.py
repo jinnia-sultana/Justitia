@@ -100,16 +100,21 @@ def _match_claim_to_event(
 class CaseGraphBuilder:
     """Deterministically builds and persists the Case Knowledge Graph (NFR-17)."""
 
+    def __init__(self, *, user_id: str | None = None) -> None:
+        self._user_id = user_id
+
     def build_case_graph(
         self,
         case_id: str,
         *,
         prompt_version: str | None = None,
+        user_id: str | None = None,
     ) -> CaseGraphSummary:
         t0 = time.perf_counter()
+        scoped_uid = user_id if user_id is not None else self._user_id
 
         # 1. Load completed non-local-only extractions under RLS.
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=scoped_uid) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 clauses = [
                     "e.case_id = %s",
@@ -491,7 +496,7 @@ class CaseGraphBuilder:
                 )
 
         # 6. Persist atomically under forced RLS; NEVER touch advocate_corrections (FR-41).
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=scoped_uid) as conn:
             with conn.cursor() as cur:
                 for tbl in (
                     "case_claim_comparisons",
@@ -694,9 +699,9 @@ class CaseGraphBuilder:
         return summary
 
 
-def get_case_graph(case_id: str) -> dict[str, Any]:
+def get_case_graph(case_id: str, *, user_id: str | None = None) -> dict[str, Any]:
     """Return full RLS-isolated Case Knowledge Graph for `case_id`."""
-    with db_session(case_id=case_id) as conn:
+    with db_session(case_id=case_id, user_id=user_id) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute("SELECT * FROM case_persons WHERE case_id = %s ORDER BY canonical_name ASC", (case_id,))
             persons = list(cur.fetchall())
