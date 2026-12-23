@@ -493,3 +493,103 @@ class ArgumentTelemetryRecord(BaseModel):
     retries: int = 0
 
 
+# =============================================================================
+# Milestone 4.4: Critical Review Pass & High-Stakes Escalation Models (FR-49, 60)
+# =============================================================================
+
+
+class EscalationCandidate(BaseModel):
+    """Claim qualifying for optional high-stakes escalation (FR-60)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    case_id: str
+    argument_id: str
+    side: ArgumentSide
+    charged_section: str | None = None
+    claim_index: int = Field(ge=0)
+    claim_text: str
+    claim_type: str = "legal_holding"
+    current_support_label: SupportLabel
+    reviewer_confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    trigger_reasons: list[str] = Field(default_factory=list)
+    cited_passages: list[dict[str, Any]] = Field(default_factory=list)
+    contrary_passages: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class EscalationDecision(BaseModel):
+    """Result returned by a pluggable `EscalationDecider` (FR-60)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    claim_index: int = Field(ge=0)
+    support_label: SupportLabel
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    rationale: str = ""
+    provider: str
+    model: str = ""
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: Decimal = Decimal("0")
+    applied: bool = True
+
+
+class ArgumentReviewOutcome(BaseModel):
+    """Calibrated outcome of one critical-review pass on a single argument."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    review: ArgumentCriticalReviewRecord
+    previous_support_label: SupportLabel
+    calibrated_support_label: SupportLabel
+    downgraded: bool = False
+    escalation_decisions: list[EscalationDecision] = Field(default_factory=list)
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: Decimal = Decimal("0")
+    latency_ms: int = 0
+
+
+class VersionCriticalReviewResult(BaseModel):
+    """Aggregate result of reviewing an analysis version or targeted argument subset."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    case_id: str
+    version_id: str
+    outcomes: list[ArgumentReviewOutcome] = Field(default_factory=list)
+    arguments_reviewed: int = 0
+    downgraded_count: int = 0
+    escalated_count: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: Decimal = Decimal("0")
+    latency_ms: int = 0
+
+
+class ReviewTelemetryRecord(BaseModel):
+    """Zero-case-text structured telemetry log record for critical review (FR-73, NFR-05)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    event: str
+    case_id: str
+    version_id: str | None = None
+    argument_id: str | None = None
+    model: str = ""
+    provider_host: str = ""
+    prompt_version: str | None = None
+    arguments_reviewed: int = 0
+    downgraded_count: int = 0
+    escalated_count: int = 0
+    assumptions_flagged: int = 0
+    weak_citations_flagged: int = 0
+    unaddressed_contrary_flagged: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: str = "0.000000"
+    latency_ms: int = 0
+    retries: int = 0
+
+
+
