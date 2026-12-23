@@ -358,3 +358,138 @@ class ResearchStepTelemetryRecord(BaseModel):
     contrary_count: int = 0
     unresolved_gaps_count: int = 0
 
+
+# =============================================================================
+# Milestone 4.3: Dual-Side Argument Synthesis & Verification Models
+# =============================================================================
+
+AdvocateDecisionType = Literal["pending", "accepted", "rejected"]
+
+StatuteVersionStatus = Literal[
+    "applicable",
+    "post_incident",
+    "superseded_before_incident",
+    "foreign_persuasive",
+    "unversioned",
+]
+
+
+class PremiseRefInput(BaseModel):
+    """Input premise link reference for arguments (FR-47, FR-51, FR-52)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    target_type: Literal["claim", "evidence", "document", "passage"]
+    target_id: str
+    is_essential: bool = True
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class StatuteVersionFinding(BaseModel):
+    """Per-citation FR-64 statute version and jurisdiction compliance finding."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    passage_id: str
+    provision_id: str | None = None
+    version_id: str | None = None
+    jurisdiction: str = ""
+    authority_tier: str = ""
+    status: StatuteVersionStatus
+    note: str
+
+
+class StatuteVersionCheckResult(BaseModel):
+    """Aggregate FR-64 compliance check across all verified citations in an argument."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    incident_date: str | None = None
+    case_jurisdiction: str = "BD"
+    has_inapplicable_statute: bool = False
+    has_foreign_persuasive: bool = False
+    findings: list[StatuteVersionFinding] = Field(default_factory=list)
+    summary_note: str = ""
+
+
+class ArgumentDecisionRequest(BaseModel):
+    """Senior advocate accept/reject decision payload (FR-50)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["accepted", "rejected"]
+    reason: str | None = None
+
+
+class UserWrittenArgumentCreate(BaseModel):
+    """Advocate-authored argument or counter-argument payload (FR-51)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    side: ArgumentSide
+    title: str
+    summary: str
+    charged_section: str | None = None
+    claims: list[dict[str, Any]] = Field(default_factory=list)
+    relies_on: list[PremiseRefInput] = Field(default_factory=list)
+    counters_argument_ids: list[str] = Field(default_factory=list)
+    version_id: str | None = None
+
+
+class ArgumentWithLinksView(BaseModel):
+    """Argument hydrated with its premise/counter links and FR-50 decision overlay."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    argument: CaseArgumentRecord
+    links: list[ArgumentPremiseLinkRecord] = Field(default_factory=list)
+    is_user_written: bool = False
+    advocate_decision: AdvocateDecisionType = "pending"
+    decision_reason: str | None = None
+    decided_by: str | None = None
+    decided_at: datetime | None = None
+    nfr08_flags: list[str] = Field(default_factory=list)
+    statute_version_check: StatuteVersionCheckResult | None = None
+
+
+class ArgumentSynthesisResult(BaseModel):
+    """Persisted output of dual-side argument synthesis for one analysis version."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    version: CaseAnalysisVersionRecord
+    prosecution_arguments: list[ArgumentWithLinksView] = Field(default_factory=list)
+    defence_arguments: list[ArgumentWithLinksView] = Field(default_factory=list)
+    links: list[ArgumentPremiseLinkRecord] = Field(default_factory=list)
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: Decimal = Decimal("0")
+    latency_ms: int = 0
+    verification_summary: dict[str, Any] = Field(default_factory=dict)
+
+
+class ArgumentTelemetryRecord(BaseModel):
+    """Zero-case-text structured telemetry log record for argument synthesis (FR-73, NFR-05)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    event: str
+    case_id: str
+    version_id: str | None = None
+    task_id: str | None = None
+    model: str = ""
+    provider_host: str = ""
+    prompt_version: str | None = None
+    prosecution_count: int = 0
+    defence_count: int = 0
+    insufficient_count: int = 0
+    verified_citations: int = 0
+    rejected_citations: int = 0
+    nfr08_blocked_count: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: str = "0.000000"
+    latency_ms: int = 0
+    retries: int = 0
+
+
