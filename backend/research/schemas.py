@@ -206,3 +206,155 @@ class CaseAnalysisDiffRecord(BaseModel):
     trigger_premise_id: str | None = None
     diff_payload: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime | None = None
+
+
+# =============================================================================
+# Milestone 4.2: Research State Machine Models
+# =============================================================================
+
+
+class ResearchSubQuery(BaseModel):
+    """Planned or executed English/Bangla legal or factual sub-query (FR-43, FR-44)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    query_id: str
+    query: str
+    language: Literal["en", "bn", "mixed"] = "en"
+    focus: Literal["statutory", "precedent", "factual", "procedural", "contrary"] = "statutory"
+    target_sections: list[str] = Field(default_factory=list)
+    rationale: str = ""
+    iteration: int = 1
+
+
+class RetrievedPassageItem(BaseModel):
+    """Normalized passage stored inside a checkpointed research evidence bundle."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    passage_id: str
+    doc_id: str
+    source_type: str
+    library_scope: str = "shared_base"
+    jurisdiction: str = "BD"
+    authority_tier: str = ""
+    language: str = "en"
+    chunk_role: str = ""
+    source_field: str = "body"
+    is_authoritative_court_text: bool = True
+    citation_display: str = ""
+    citation_meta: dict[str, Any] = Field(default_factory=dict)
+    provision_id: str | None = None
+    version_id: str | None = None
+    canonical_section_keys: list[str] = Field(default_factory=list)
+    cited_cases_chunk: list[str] = Field(default_factory=list)
+    outcome_tags: list[str] = Field(default_factory=list)
+    year: int | None = None
+    char_start: int = 0
+    char_end: int | None = None
+    text_sha256: str = ""
+    text: str = ""
+    final_score: float = 0.0
+    channels: list[str] = Field(default_factory=list)
+    retrieval_origin: Literal["hybrid", "citation_graph", "concordance", "contrary"] = "hybrid"
+    contrary_polarity: str | None = None
+    is_headnote: bool = False
+    editorial_warning: str | None = None
+    matched_query_ids: list[str] = Field(default_factory=list)
+
+
+class UnresolvedGapItem(BaseModel):
+    """Explicit gap surfaced during research or early stop (FR-45, FR-46, NFR-12)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    gap_id: str
+    category: Literal[
+        "element_coverage",
+        "missing_document",
+        "procedural_authority",
+        "contrary_authority",
+        "statute_version",
+        "budget_incomplete",
+        "other",
+    ] = "other"
+    description: str
+    target_section: str | None = None
+    severity: Literal["high", "medium", "low"] = "medium"
+
+
+class ResearchEvidenceBundle(BaseModel):
+    """Checkpointed evidence bundle produced by the Milestone 4.2 state machine."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    task_id: str
+    case_id: str
+    query: str
+    charged_sections: list[str] = Field(default_factory=list)
+    jurisdiction: str = "BD"
+    incident_date: str | None = None
+    iterations_completed: int = 0
+    queries_executed: list[ResearchSubQuery] = Field(default_factory=list)
+    primary_passages: list[RetrievedPassageItem] = Field(default_factory=list)
+    graph_passages: list[RetrievedPassageItem] = Field(default_factory=list)
+    contrary_passages: list[RetrievedPassageItem] = Field(default_factory=list)
+    statute_provisions: list[dict[str, Any]] = Field(default_factory=list)
+    concordance_links: list[dict[str, Any]] = Field(default_factory=list)
+    citation_graph_edges: list[dict[str, Any]] = Field(default_factory=list)
+    unresolved_gaps: list[UnresolvedGapItem] = Field(default_factory=list)
+    coverage_assessment: dict[str, Any] = Field(default_factory=dict)
+
+
+class ResearchRunResult(BaseModel):
+    """Final or partial outcome returned by `ResearchStateMachine` (FR-45, FR-46, NFR-12)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    task: ResearchTaskRecord
+    status: ResearchTaskStatus
+    stop_reason: ResearchStopReason | None = None
+    is_partial: bool = False
+    steps_used: int = 0
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: Decimal = Decimal("0")
+    latency_ms: int = 0
+    unresolved_gaps: list[UnresolvedGapItem] = Field(default_factory=list)
+    evidence: ResearchEvidenceBundle
+    checkpoints_count: int = 0
+    resumed_from_step: int | None = None
+
+
+class ResearchStepTelemetryRecord(BaseModel):
+    """Zero-case-text structured telemetry log record (FR-73, NFR-05).
+
+    Strictly IDs, counts, timings, token/cost metrics, model metadata, and stop reason.
+    Never contains query text, passage text, or prompt contents.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    event: str
+    task_id: str
+    case_id: str
+    step_index: int | None = None
+    state_name: str | None = None
+    next_state: str | None = None
+    status: str = "running"
+    stop_reason: str | None = None
+    model: str = ""
+    provider_host: str = ""
+    prompt_version: str | None = None
+    tokens_in: int = 0
+    tokens_out: int = 0
+    total_tokens: int = 0
+    cost_usd: str = "0.000000"
+    latency_ms: int = 0
+    retries: int = 0
+    queries_count: int = 0
+    passages_retrieved_count: int = 0
+    passage_ids: list[str] = Field(default_factory=list)
+    contrary_count: int = 0
+    unresolved_gaps_count: int = 0
+
