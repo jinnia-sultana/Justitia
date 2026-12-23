@@ -66,8 +66,17 @@ def _log_event(event: str, **fields: Any) -> None:
 class CaseRepository:
     """Manages cases, memberships, documents, local-only propagation, and deletions."""
 
-    def __init__(self, storage: FileStorage | None = None) -> None:
+    def __init__(
+        self,
+        storage: FileStorage | None = None,
+        *,
+        user_id: str | None = None,
+    ) -> None:
         self._storage = storage
+        self._user_id = user_id
+
+    def _resolve_user_id(self, user_id: str | None = None) -> str | None:
+        return user_id if user_id is not None else self._user_id
 
     @property
     def storage(self) -> FileStorage:
@@ -93,12 +102,19 @@ class CaseRepository:
     # Cases (FR-18, FR-19, FR-20, FR-21, FR-22, FR-72)
     # =========================================================================
 
-    def create_case(self, payload: CaseCreate, *, case_id: str | None = None) -> CaseRecord:
+    def create_case(
+        self,
+        payload: CaseCreate,
+        *,
+        case_id: str | None = None,
+        user_id: str | None = None,
+    ) -> CaseRecord:
         new_case_id = (case_id or str(uuid.uuid4())).strip()
         if not new_case_id:
             raise CaseWorkspaceError("case_id must not be empty.")
 
-        with db_session(case_id=new_case_id) as conn:
+        actor_id = self._resolve_user_id(user_id) or payload.owner_user_id
+        with db_session(case_id=new_case_id, user_id=actor_id) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     """
@@ -144,26 +160,32 @@ class CaseRepository:
         _log_event("case_created", case_id=new_case_id, has_owner=bool(payload.owner_user_id))
         return CaseRecord.model_validate(row)
 
-    def get_case(self, case_id: str) -> CaseRecord | None:
-        with db_session(case_id=case_id) as conn:
+    def get_case(self, case_id: str, *, user_id: str | None = None) -> CaseRecord | None:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 row = self._fetch_case_in_tx(cur, case_id)
         return CaseRecord.model_validate(row) if row else None
 
     def list_cases_for_user(self, user_id: str) -> list[CaseProgressSummary]:
-        with db_session(case_id=None) as conn:
+        with db_session(case_id=None, user_id=user_id) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute("SELECT * FROM list_user_cases(%s)", (user_id,))
                 rows = cur.fetchall()
         return [CaseProgressSummary.model_validate(r) for r in rows]
 
-    def update_case(self, case_id: str, patch: CaseUpdate) -> CaseRecord:
+    def update_case(
+        self,
+        case_id: str,
+        patch: CaseUpdate,
+        *,
+        user_id: str | None = None,
+    ) -> CaseRecord:
         provided = {
             k: getattr(patch, k)
             for k in patch.model_fields_set
             if k in _ALLOWED_CASE_UPDATE_FIELDS
         }
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 existing = self._require_case_in_tx(cur, case_id, require_open=True)
                 if not provided:
@@ -190,8 +212,8 @@ class CaseRepository:
         _log_event("case_updated", case_id=case_id, field_count=len(provided))
         return CaseRecord.model_validate(row)
 
-    def close_case(self, case_id: str) -> CaseRecord:
-        with db_session(case_id=case_id) as conn:
+    def close_case(self, case_id: str, *, user_id: str | None = None) -> CaseRecord:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_case_in_tx(cur, case_id)
                 cur.execute(
@@ -209,8 +231,8 @@ class CaseRepository:
         _log_event("case_closed", case_id=case_id)
         return CaseRecord.model_validate(row)
 
-    def reopen_case(self, case_id: str) -> CaseRecord:
-        with db_session(case_id=case_id) as conn:
+    def reopen_case(self, case_id: str, *, user_id: str | None = None) -> CaseRecord:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_case_in_tx(cur, case_id)
                 cur.execute(
@@ -234,12 +256,13 @@ class CaseRepository:
         new_owner_user_id: str,
         *,
         acted_by: str | None = None,
+        user_id: str | None = None,
     ) -> CaseRecord:
         new_owner = (new_owner_user_id or "").strip()
         if not new_owner:
             raise CaseWorkspaceError("new_owner_user_id must not be empty.")
 
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_case_in_tx(cur, case_id)
                 cur.execute(
@@ -265,9 +288,15 @@ class CaseRepository:
         _log_event("case_ownership_transferred", case_id=case_id, new_owner_user_id=new_owner)
         return CaseRecord.model_validate(row)
 
-    def delete_case(self, case_id: str, *, confirm_name: str) -> dict[str, Any]:
+    def delete_case(
+        self,
+        case_id: str,
+        *,
+        confirm_name: str,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
         storage_keys: list[str] = []
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 existing = self._require_case_in_tx(cur, case_id)
                 if not confirm_name or confirm_name.strip() != existing["name"].strip():
@@ -334,12 +363,13 @@ class CaseRepository:
         role: CaseMemberRole,
         *,
         added_by: str | None = None,
+        actor_user_id: str | None = None,
     ) -> CaseMemberRecord:
         clean_uid = (user_id or "").strip()
         if not clean_uid:
             raise CaseWorkspaceError("user_id must not be empty.")
 
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(actor_user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_case_in_tx(cur, case_id, require_open=True)
                 cur.execute(
@@ -357,8 +387,14 @@ class CaseRepository:
         _log_event("case_member_added", case_id=case_id, user_id=clean_uid, role=role)
         return CaseMemberRecord.model_validate(row)
 
-    def remove_member(self, case_id: str, user_id: str) -> bool:
-        with db_session(case_id=case_id) as conn:
+    def remove_member(
+        self,
+        case_id: str,
+        user_id: str,
+        *,
+        actor_user_id: str | None = None,
+    ) -> bool:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(actor_user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 case_row = self._require_case_in_tx(cur, case_id, require_open=True)
                 if case_row["owner_user_id"] and case_row["owner_user_id"] == user_id:
@@ -375,8 +411,13 @@ class CaseRepository:
         _log_event("case_member_removed", case_id=case_id, user_id=user_id, removed=removed)
         return removed
 
-    def list_members(self, case_id: str) -> list[CaseMemberRecord]:
-        with db_session(case_id=case_id) as conn:
+    def list_members(
+        self,
+        case_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> list[CaseMemberRecord]:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     "SELECT * FROM case_members WHERE case_id = %s ORDER BY added_at ASC, user_id ASC",
@@ -401,6 +442,7 @@ class CaseRepository:
         uploaded_by: str | None = None,
         doc_id: str | None = None,
         max_bytes: int | None = None,
+        user_id: str | None = None,
     ) -> CaseDocumentRecord:
         canonical_mime, canonical_ext = validate_upload_file(
             filename,
@@ -408,9 +450,10 @@ class CaseRepository:
             mime_type=mime_type,
             max_bytes=max_bytes,
         )
+        scoped_uid = self._resolve_user_id(user_id)
 
         # Fail fast if case does not exist or is closed before writing to storage.
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=scoped_uid) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_case_in_tx(cur, case_id, require_open=True)
 
@@ -422,7 +465,7 @@ class CaseRepository:
 
         self.storage.put(storage_key, content, content_type=canonical_mime)
         try:
-            with db_session(case_id=case_id) as conn:
+            with db_session(case_id=case_id, user_id=scoped_uid) as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
                     self._require_case_in_tx(cur, case_id, require_open=True)
                     cur.execute(
@@ -470,8 +513,14 @@ class CaseRepository:
         )
         return CaseDocumentRecord.model_validate(row)
 
-    def get_document(self, case_id: str, doc_id: str) -> CaseDocumentRecord | None:
-        with db_session(case_id=case_id) as conn:
+    def get_document(
+        self,
+        case_id: str,
+        doc_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> CaseDocumentRecord | None:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     "SELECT * FROM case_documents WHERE case_id = %s AND doc_id = %s",
@@ -480,8 +529,13 @@ class CaseRepository:
                 row = cur.fetchone()
         return CaseDocumentRecord.model_validate(row) if row else None
 
-    def list_documents(self, case_id: str) -> list[CaseDocumentRecord]:
-        with db_session(case_id=case_id) as conn:
+    def list_documents(
+        self,
+        case_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> list[CaseDocumentRecord]:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     "SELECT * FROM case_documents WHERE case_id = %s ORDER BY created_at DESC, doc_id ASC",
@@ -495,8 +549,10 @@ class CaseRepository:
         case_id: str,
         doc_id: str,
         doc_type: DocumentType,
+        *,
+        user_id: str | None = None,
     ) -> CaseDocumentRecord:
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_case_in_tx(cur, case_id, require_open=True)
                 cur.execute(
@@ -520,9 +576,11 @@ class CaseRepository:
         case_id: str,
         doc_id: str,
         local_only: bool,
+        *,
+        user_id: str | None = None,
     ) -> CaseDocumentRecord:
         flag = bool(local_only)
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_case_in_tx(cur, case_id, require_open=True)
                 cur.execute(
@@ -581,6 +639,7 @@ class CaseRepository:
         ocr_avg_confidence: float | None = None,
         has_handwriting: bool | None = None,
         has_low_confidence_pages: bool | None = None,
+        user_id: str | None = None,
     ) -> CaseDocumentRecord:
         assignments = ["status = %s", "error_message = %s", "updated_at = now()"]
         params: list[Any] = [status, error_message]
@@ -602,7 +661,7 @@ class CaseRepository:
 
         params.extend([case_id, doc_id])
 
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     f"""
@@ -619,10 +678,16 @@ class CaseRepository:
         _log_event("case_document_status_updated", case_id=case_id, doc_id=doc_id, status=status)
         return CaseDocumentRecord.model_validate(row)
 
-    def delete_document(self, case_id: str, doc_id: str) -> bool:
+    def delete_document(
+        self,
+        case_id: str,
+        doc_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> bool:
         storage_key: str | None = None
         page_keys: list[str] = []
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_case_in_tx(cur, case_id, require_open=True)
                 cur.execute(

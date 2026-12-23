@@ -64,6 +64,12 @@ class AdvocateCorrectionRecord(BaseModel):
 class AdvocateCorrectionRepository:
     """RLS-isolated repository for separate advocate corrections (FR-41)."""
 
+    def __init__(self, *, user_id: str | None = None) -> None:
+        self._user_id = user_id
+
+    def _resolve_user_id(self, user_id: str | None = None) -> str | None:
+        return user_id if user_id is not None else self._user_id
+
     @staticmethod
     def _require_open_case(cur, case_id: str) -> None:
         cur.execute("SELECT status FROM cases WHERE case_id = %s", (case_id,))
@@ -79,9 +85,10 @@ class AdvocateCorrectionRepository:
         data: AdvocateCorrectionCreate,
         *,
         correction_id: str | None = None,
+        user_id: str | None = None,
     ) -> AdvocateCorrectionRecord:
         cid = (correction_id or f"cor_{uuid.uuid4().hex}").strip()
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_open_case(cur, case_id)
                 cur.execute(
@@ -120,6 +127,7 @@ class AdvocateCorrectionRepository:
         include_reverted: bool = False,
         target_type: str | None = None,
         target_id: str | None = None,
+        user_id: str | None = None,
     ) -> list[AdvocateCorrectionRecord]:
         clauses = ["case_id = %s"]
         params: list[Any] = [case_id]
@@ -131,7 +139,7 @@ class AdvocateCorrectionRepository:
         if target_id:
             clauses.append("target_id = %s")
             params.append(target_id.strip())
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     f"""
@@ -144,8 +152,14 @@ class AdvocateCorrectionRepository:
                 rows = cur.fetchall()
         return [AdvocateCorrectionRecord.model_validate(r) for r in rows]
 
-    def revert_correction(self, case_id: str, correction_id: str) -> AdvocateCorrectionRecord:
-        with db_session(case_id=case_id) as conn:
+    def revert_correction(
+        self,
+        case_id: str,
+        correction_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> AdvocateCorrectionRecord:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_open_case(cur, case_id)
                 cur.execute(

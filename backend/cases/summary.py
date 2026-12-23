@@ -16,9 +16,13 @@ from backend.db.connection import db_session
 _PARTY_ROLES = frozenset({"accused", "victim", "informant", "counsel"})
 
 
-def build_case_summary(case_id: str) -> dict[str, Any]:
+def build_case_summary(
+    case_id: str,
+    *,
+    user_id: str | None = None,
+) -> dict[str, Any]:
     """Assemble FR-38 Case Summary with separate advocate corrections & side-by-side contradictions."""
-    with db_session(case_id=case_id) as conn:
+    with db_session(case_id=case_id, user_id=user_id) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute("SELECT * FROM cases WHERE case_id = %s", (case_id,))
             case_row = cur.fetchone()
@@ -58,8 +62,10 @@ def build_case_summary(case_id: str) -> dict[str, Any]:
             )
             raw_flags = list(cur.fetchall())
 
-    graph = get_case_graph(case_id)
-    corrections = AdvocateCorrectionRepository().list_corrections(case_id, include_reverted=False)
+    graph = get_case_graph(case_id, user_id=user_id)
+    corrections = AdvocateCorrectionRepository(user_id=user_id).list_corrections(
+        case_id, include_reverted=False
+    )
 
     persons = apply_corrections_overlay(
         graph["persons"], corrections, id_field="person_id", target_type="person"
@@ -182,18 +188,24 @@ class CaseAnalyzer:
         graph_builder: CaseGraphBuilder | None = None,
         gap_detector: GapDetector | None = None,
         procedural_detector: ProceduralFlagDetector | None = None,
+        user_id: str | None = None,
     ) -> None:
-        self.graph_builder = graph_builder or CaseGraphBuilder()
-        self.gap_detector = gap_detector or GapDetector()
-        self.procedural_detector = procedural_detector or ProceduralFlagDetector()
+        self._user_id = user_id
+        self.graph_builder = graph_builder or CaseGraphBuilder(user_id=user_id)
+        self.gap_detector = gap_detector or GapDetector(user_id=user_id)
+        self.procedural_detector = procedural_detector or ProceduralFlagDetector(user_id=user_id)
 
     def run_analysis(
         self,
         case_id: str,
         *,
         prompt_version: str | None = None,
+        user_id: str | None = None,
     ) -> dict[str, Any]:
-        self.graph_builder.build_case_graph(case_id, prompt_version=prompt_version)
-        self.gap_detector.detect_gaps(case_id)
-        self.procedural_detector.detect_flags(case_id)
-        return build_case_summary(case_id)
+        scoped_uid = user_id if user_id is not None else self._user_id
+        self.graph_builder.build_case_graph(
+            case_id, prompt_version=prompt_version, user_id=scoped_uid
+        )
+        self.gap_detector.detect_gaps(case_id, user_id=scoped_uid)
+        self.procedural_detector.detect_flags(case_id, user_id=scoped_uid)
+        return build_case_summary(case_id, user_id=scoped_uid)

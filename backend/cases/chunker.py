@@ -314,17 +314,19 @@ def index_case_document(
     *,
     embedder: Any | None = None,
     cfg: ChunkingConfig | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any]:
     """Chunk, embed (BGE-M3), and upsert case document passages into Postgres under RLS."""
     t0 = time.perf_counter()
-    case_record = repo.get_case(case_id)
+    scoped_uid = user_id if user_id is not None else getattr(repo, "_user_id", None)
+    case_record = repo.get_case(case_id, user_id=scoped_uid)
     if case_record is None:
         raise CaseNotFoundError(f"Case not found: {case_id}")
-    doc = repo.get_document(case_id, doc_id)
+    doc = repo.get_document(case_id, doc_id, user_id=scoped_uid)
     if doc is None:
         raise DocumentNotFoundError(f"Document not found: {doc_id}")
 
-    pages = list_document_pages(case_id, doc_id)
+    pages = list_document_pages(case_id, doc_id, user_id=scoped_uid)
     chunks = chunk_case_pages(case_record, doc, pages, cfg=cfg)
 
     embeddings = None
@@ -351,7 +353,7 @@ def index_case_document(
     year_val = case_record.incident_date.year if case_record.incident_date else None
     label = _DOC_TYPE_LABELS.get(doc.doc_type, "Case Document")
 
-    with db_session(case_id=case_id) as conn:
+    with db_session(case_id=case_id, user_id=scoped_uid) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 """

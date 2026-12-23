@@ -80,14 +80,17 @@ class ProceduralFlagDetector:
         *,
         fir_delay_threshold_days: int = 2,
         charge_sheet_delay_days: int = 120,
+        user_id: str | None = None,
     ) -> None:
         self.fir_delay_threshold_days = int(fir_delay_threshold_days)
         self.charge_sheet_delay_days = int(charge_sheet_delay_days)
+        self._user_id = user_id
 
-    def detect_flags(self, case_id: str) -> ProceduralFlagResult:
+    def detect_flags(self, case_id: str, *, user_id: str | None = None) -> ProceduralFlagResult:
         t0 = time.perf_counter()
+        scoped_uid = user_id if user_id is not None else self._user_id
 
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=scoped_uid) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute("SELECT * FROM cases WHERE case_id = %s", (case_id,))
                 case_row = cur.fetchone()
@@ -226,7 +229,7 @@ class ProceduralFlagDetector:
         )
 
         # Persist atomically under forced RLS
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=scoped_uid) as conn:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM case_procedural_flags WHERE case_id = %s", (case_id,))
                 for f in flags:

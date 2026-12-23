@@ -386,6 +386,7 @@ class CaseExtractor:
         max_passages_per_run: int | None = None,
         max_tokens_budget: int | None = None,
         min_quote_chars: int = 3,
+        user_id: str | None = None,
     ) -> None:
         self.config = config or LLMConfig.from_env()
         self._llm_client = llm_client
@@ -393,6 +394,10 @@ class CaseExtractor:
         self.max_passages_per_run = max_passages_per_run
         self.max_tokens_budget = max_tokens_budget
         self.min_quote_chars = min_quote_chars
+        self._user_id = user_id
+
+    def _resolve_user_id(self, user_id: str | None = None) -> str | None:
+        return user_id if user_id is not None else self._user_id
 
     def _get_llm_client(self) -> LLMClient:
         if self._llm_client is None:
@@ -403,8 +408,10 @@ class CaseExtractor:
         self,
         case_id: str,
         doc_ids: Sequence[str] | None = None,
+        *,
+        user_id: str | None = None,
     ) -> tuple[list[dict[str, Any]], int]:
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 skip_sql = """
                     SELECT COUNT(*)::int AS cnt
@@ -447,8 +454,13 @@ class CaseExtractor:
                 rows = cur.fetchall()
         return rows, skipped_local_only
 
-    def _fetch_completed_hashes(self, case_id: str) -> dict[str, str]:
-        with db_session(case_id=case_id) as conn:
+    def _fetch_completed_hashes(
+        self,
+        case_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> dict[str, str]:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
                     """
@@ -469,8 +481,9 @@ class CaseExtractor:
         *,
         total_passages: int,
         skipped_local_only: int,
+        user_id: str | None = None,
     ) -> None:
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -509,9 +522,10 @@ class CaseExtractor:
         latency_ms: float,
         retries: int,
         stop_reason: str,
+        user_id: str | None = None,
     ) -> None:
         extraction_id = f"ext_{uuid.uuid4().hex}"
-        with db_session(case_id=case_id) as conn:
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -568,8 +582,13 @@ class CaseExtractor:
                     ),
                 )
 
-    def _finalize_run_row(self, summary: ExtractionRunSummary) -> None:
-        with db_session(case_id=summary.case_id) as conn:
+    def _finalize_run_row(
+        self,
+        summary: ExtractionRunSummary,
+        *,
+        user_id: str | None = None,
+    ) -> None:
+        with db_session(case_id=summary.case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -612,11 +631,15 @@ class CaseExtractor:
         doc_ids: Sequence[str] | None = None,
         resume: bool = True,
         force: bool = False,
+        user_id: str | None = None,
     ) -> ExtractionRunSummary:
         """Extract structured facts per passage with checkpointing, resume & budgets."""
         t_run = time.perf_counter()
+        scoped_uid = self._resolve_user_id(user_id)
         run_id = f"xrun_{uuid.uuid4().hex}"
-        eligible_rows, skipped_local_only = self._fetch_passages(case_id, doc_ids=doc_ids)
+        eligible_rows, skipped_local_only = self._fetch_passages(
+            case_id, doc_ids=doc_ids, user_id=scoped_uid
+        )
 
         # Defense-in-depth Python filter in case SQL ever changes (FR-29).
         safe_rows = []
@@ -627,13 +650,16 @@ class CaseExtractor:
             safe_rows.append(r)
 
         completed_hashes = (
-            self._fetch_completed_hashes(case_id) if (resume and not force) else {}
+            self._fetch_completed_hashes(case_id, user_id=scoped_uid)
+            if (resume and not force)
+            else {}
         )
         self._create_run_row(
             run_id,
             case_id,
             total_passages=len(safe_rows),
             skipped_local_only=skipped_local_only,
+            user_id=scoped_uid,
         )
 
         sys_sha = sha256_text(EXTRACTION_SYSTEM_PROMPT)
@@ -757,6 +783,7 @@ class CaseExtractor:
                     latency_ms=p_latency_ms,
                     retries=p_retries,
                     stop_reason=p_stop,
+                    user_id=scoped_uid,
                 )
                 completed_count += 1
                 items_submitted += verified.items_submitted
@@ -802,6 +829,7 @@ class CaseExtractor:
                     latency_ms=p_latency_ms,
                     retries=p_retries,
                     stop_reason=p_stop,
+                    user_id=scoped_uid,
                 )
                 failed_count += 1
                 _emit_telemetry(
@@ -864,7 +892,7 @@ class CaseExtractor:
             total_tokens=run_total_tokens,
             total_latency_ms=total_latency_ms,
         )
-        self._finalize_run_row(summary)
+        self._finalize_run_row(summary, user_id=scoped_uid)
         return summary
 
 
@@ -873,6 +901,7 @@ def list_case_extractions(
     *,
     doc_id: str | None = None,
     prompt_version: str | None = None,
+    user_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """List checkpointed per-passage extractions visible under RLS for `case_id`."""
     clauses = ["case_id = %s"]
@@ -883,7 +912,7 @@ def list_case_extractions(
     if prompt_version:
         clauses.append("prompt_version = %s")
         params.append(prompt_version)
-    with db_session(case_id=case_id) as conn:
+    with db_session(case_id=case_id, user_id=user_id) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 f"""
@@ -905,6 +934,7 @@ def list_extraction_snapshots(
     case_id: str,
     *,
     doc_id: str | None = None,
+    user_id: str | None = None,
 ) -> list[dict[str, Any]]:
     """List FR-71 'what the AI saw' extraction snapshots visible under RLS."""
     clauses = ["case_id = %s"]
@@ -912,7 +942,7 @@ def list_extraction_snapshots(
     if doc_id:
         clauses.append("doc_id = %s")
         params.append(doc_id)
-    with db_session(case_id=case_id) as conn:
+    with db_session(case_id=case_id, user_id=user_id) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 f"""

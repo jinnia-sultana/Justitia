@@ -88,8 +88,10 @@ def _persist_pages(
     case_id: str,
     doc_id: str,
     page_rows: Sequence[dict[str, Any]],
+    *,
+    user_id: str | None = None,
 ) -> list[CaseDocumentPageRecord]:
-    with db_session(case_id=case_id) as conn:
+    with db_session(case_id=case_id, user_id=user_id) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 "DELETE FROM case_document_pages WHERE case_id = %s AND doc_id = %s",
@@ -166,9 +168,11 @@ def extract_document_pages(
     confidence_threshold: float | None = None,
     render_dpi: int | None = None,
     min_text_chars: int | None = None,
+    user_id: str | None = None,
 ) -> list[CaseDocumentPageRecord]:
     """Extract page text via pdf.js/PyMuPDF text layer, routing scanned/Bijoy pages to OCR."""
-    doc = repo.get_document(case_id, doc_id)
+    scoped_uid = user_id if user_id is not None else getattr(repo, "_user_id", None)
+    doc = repo.get_document(case_id, doc_id, user_id=scoped_uid)
     if doc is None:
         raise DocumentNotFoundError(f"Document not found: {doc_id}")
 
@@ -285,12 +289,17 @@ def extract_document_pages(
             )
         )
 
-    return _persist_pages(case_id, doc_id, page_rows)
+    return _persist_pages(case_id, doc_id, page_rows, user_id=scoped_uid)
 
 
-def list_document_pages(case_id: str, doc_id: str) -> list[CaseDocumentPageRecord]:
+def list_document_pages(
+    case_id: str,
+    doc_id: str,
+    *,
+    user_id: str | None = None,
+) -> list[CaseDocumentPageRecord]:
     """Return all pages for a document ordered by page_number."""
-    with db_session(case_id=case_id) as conn:
+    with db_session(case_id=case_id, user_id=user_id) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             cur.execute(
                 """
@@ -313,10 +322,12 @@ def save_page_correction(
     *,
     corrected_by: str | None = None,
     clear_review_flag: bool = True,
+    user_id: str | None = None,
 ) -> CaseDocumentPageRecord:
     """Persist human OCR correction without overwriting original `raw_text` (FR-28)."""
     new_lang = _normalize_language(corrected_text)
-    with db_session(case_id=case_id) as conn:
+    scoped_uid = user_id if user_id is not None else getattr(repo, "_user_id", None)
+    with db_session(case_id=case_id, user_id=scoped_uid) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             repo._require_case_in_tx(cur, case_id, require_open=True)
             cur.execute(

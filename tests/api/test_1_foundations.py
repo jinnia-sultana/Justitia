@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import defaultdict
+
 import psycopg
 import pytest
 
@@ -54,7 +56,7 @@ def test_admin_routes_refuse_every_other_role(method, path, signed_in):
 def test_non_member_gets_404_on_every_case_route(method, path, signed_in, person, make_case):
     owner, member, outsider, admin = person("senior"), person("junior"), signed_in("senior"), signed_in("admin")
     case_id = make_case(owner, member)
-    url = path.format(case_id=case_id, member_id=member.id)
+    url = path.format_map(defaultdict(lambda: "missing", case_id=case_id, member_id=member.id))
     for someone in (outsider, admin):
         response = someone.browser.request(method, url, json={"name": "Taken over"})
         assert response.status_code == 404, (method, path, someone.role)
