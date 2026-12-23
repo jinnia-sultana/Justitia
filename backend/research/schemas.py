@@ -592,4 +592,158 @@ class ReviewTelemetryRecord(BaseModel):
     retries: int = 0
 
 
+# =============================================================================
+# Milestone 4.5: Argument Map, Premise Exclusion, Re-Check & Diffs (FR-52–55)
+# =============================================================================
+
+PremiseStatus = Literal["active", "disputed", "excluded"]
+
+
+class ArgumentMapPremiseNode(BaseModel):
+    """Premise node in the FR-52 Argument Map with FR-41/FR-53 correction overlay."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    premise_type: Literal["document", "claim", "evidence", "passage"]
+    premise_id: str
+    label: str
+    doc_id: str | None = None
+    passage_id: str | None = None
+    source_type: str | None = None
+    status: PremiseStatus = "active"
+    is_transitively_affected: bool = False
+    correction_ids: list[str] = Field(default_factory=list)
+    note: str | None = None
+    dependent_argument_ids: list[str] = Field(default_factory=list)
+
+
+class ArgumentMapArgumentNode(BaseModel):
+    """Argument node in the FR-52 Argument Map."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    argument_id: str
+    side: ArgumentSide
+    title: str
+    summary: str
+    charged_section: str | None = None
+    support_label: SupportLabel
+    insufficient_material: bool = False
+    impact_status: ImpactStatus = "unaffected"
+    affected_by_premise_ids: list[str] = Field(default_factory=list)
+    is_user_written: bool = False
+    advocate_decision: AdvocateDecisionType = "pending"
+    latest_review_id: str | None = None
+    relies_on_premise_ids: list[str] = Field(default_factory=list)
+    remaining_independent_premise_ids: list[str] = Field(default_factory=list)
+    counters_argument_ids: list[str] = Field(default_factory=list)
+
+
+class ArgumentMapResponse(BaseModel):
+    """Full Argument Map graph snapshot for one analysis version (FR-52, FR-55)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    case_id: str
+    version: CaseAnalysisVersionRecord
+    premises: list[ArgumentMapPremiseNode] = Field(default_factory=list)
+    arguments: list[ArgumentMapArgumentNode] = Field(default_factory=list)
+    edges: list[ArgumentPremiseLinkRecord] = Field(default_factory=list)
+    excluded_premise_ids: list[str] = Field(default_factory=list)
+    disputed_premise_ids: list[str] = Field(default_factory=list)
+    stats: dict[str, Any] = Field(default_factory=dict)
+
+
+class ArgumentImpactItem(BaseModel):
+    """Per-argument impact classification produced by deterministic traversal (FR-53)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    argument_id: str
+    side: ArgumentSide
+    title: str
+    previous_impact_status: ImpactStatus
+    impact_status: ImpactStatus
+    dependency_kind: Literal["none", "direct", "transitive_premise", "transitive_counter"] = "none"
+    affected_by_premise_ids: list[str] = Field(default_factory=list)
+    remaining_independent_premises: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class PremiseImpactResult(BaseModel):
+    """Outcome of excluding, disputing, or restoring a premise (FR-53, NFR-09)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    case_id: str
+    version_id: str
+    premise_type: Literal["document", "claim", "evidence", "passage"]
+    premise_id: str
+    action: Literal["exclude", "dispute", "restore"]
+    correction_id: str | None = None
+    expanded_affected_premise_ids: list[str] = Field(default_factory=list)
+    impacts: list[ArgumentImpactItem] = Field(default_factory=list)
+    compromised_argument_ids: list[str] = Field(default_factory=list)
+    weakened_argument_ids: list[str] = Field(default_factory=list)
+    unaffected_argument_ids: list[str] = Field(default_factory=list)
+    elapsed_ms: float = 0.0
+
+
+class AnalysisDiffPayload(BaseModel):
+    """Structured diff comparing two immutable analysis versions (FR-55)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    from_version_id: str | None = None
+    from_version_number: int | None = None
+    to_version_id: str
+    to_version_number: int
+    trigger_premise_type: str | None = None
+    trigger_premise_id: str | None = None
+    excluded_premise_ids: list[str] = Field(default_factory=list)
+    arguments_added: list[dict[str, Any]] = Field(default_factory=list)
+    arguments_removed: list[dict[str, Any]] = Field(default_factory=list)
+    arguments_changed: list[dict[str, Any]] = Field(default_factory=list)
+    arguments_unchanged: list[dict[str, Any]] = Field(default_factory=list)
+    support_label_shifts: list[dict[str, Any]] = Field(default_factory=list)
+    newly_opened_gaps: list[dict[str, Any]] = Field(default_factory=list)
+    summary: dict[str, int] = Field(default_factory=dict)
+
+
+class IncrementalRecheckResult(BaseModel):
+    """Outcome of incremental re-check producing a new immutable version and diff (FR-54, 55)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    case_id: str
+    from_version: CaseAnalysisVersionRecord
+    to_version: CaseAnalysisVersionRecord
+    rechecked_argument_ids: list[str] = Field(default_factory=list)
+    untouched_argument_ids: list[str] = Field(default_factory=list)
+    excluded_premise_ids: list[str] = Field(default_factory=list)
+    diff: CaseAnalysisDiffRecord
+    tokens_in: int = 0
+    tokens_out: int = 0
+    cost_usd: Decimal = Decimal("0")
+    latency_ms: int = 0
+
+
+class ArgumentMapTelemetryRecord(BaseModel):
+    """Zero-case-text structured telemetry log record for argument map ops (FR-73, NFR-05)."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    event: str
+    case_id: str
+    version_id: str | None = None
+    premise_type: str | None = None
+    premise_id: str | None = None
+    compromised_count: int = 0
+    weakened_count: int = 0
+    unaffected_count: int = 0
+    rechecked_count: int = 0
+    untouched_count: int = 0
+    elapsed_ms: float = 0.0
+
+
+
 
