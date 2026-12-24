@@ -219,6 +219,18 @@ def transfer_case(
               target_id=body.new_owner_id, case_id=case_id)
 
 
+# --- Backups (FR-75). The backup service does the work; the dashboard shows how it went. ---
+
+
+@router.post("/backups", status_code=202)
+def start_backup(request: Request, admin: CurrentUser = Depends(require_admin)) -> None:
+    with _admin_db(admin) as conn, conn.cursor() as cur:
+        cur.execute("INSERT INTO backup_runs (requested_by) VALUES (%s) ON CONFLICT DO NOTHING", (admin.id,))
+        if cur.rowcount == 0:
+            raise ApiError(409, "backup_active", "A backup is already waiting or running.")
+        audit(cur, request, "backup.start", actor_id=admin.id)
+
+
 # --- Invitations ------------------------------------------------------------------
 
 INVITATION_COLUMNS = """
