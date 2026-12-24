@@ -1,0 +1,5 @@
+# Gives the worker the server's NVIDIA GPU (needs the NVIDIA Container Toolkit):
+#   docker compose -f docker-compose.yml -f docker-compose.gpu.yml up -d --build
+services:
+  worker:
+    gpus: all

@@ -1,3 +1,12 @@
+# The API and the worker both open case files.
+x-storage: &storage
+  STORAGE_BACKEND: garage
+  GARAGE_ENDPOINT: http://garage:3900
+  GARAGE_ACCESS_KEY: ${GARAGE_ACCESS_KEY:-}
+  GARAGE_SECRET_KEY: ${GARAGE_SECRET_KEY:-}
+  GARAGE_BUCKET: ${GARAGE_BUCKET:-justitia-cases}
+  MAX_UPLOAD_SIZE_MB: ${MAX_UPLOAD_SIZE_MB:-100}
+
 services:
   postgres:
     image: pgvector/pgvector:pg16
@@ -28,9 +37,9 @@ services:
       timeout: 5s
       retries: 10
 
-  # Creates and updates the tables, then exits. The only service with the admin login.
+  # Creates and updates the tables, then exits. Only this and backup have the admin login.
   migrate:
-    build: { context: ., dockerfile: backend/Dockerfile }
+    build: { context: ., dockerfile: backend/Dockerfile, target: api }
     command: ["python", "-m", "backend.db.migrate"]
     environment:
       DATABASE_ADMIN_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-justitia_dev_admin}@postgres:5432/${POSTGRES_DB:-justitia}
@@ -40,9 +49,10 @@ services:
       postgres: { condition: service_healthy }
 
   api:
-    build: { context: ., dockerfile: backend/Dockerfile }
+    build: { context: ., dockerfile: backend/Dockerfile, target: api }
     restart: unless-stopped
     environment:
+      <<: *storage
       DATABASE_URL: postgresql://${JUSTITIA_APP_USER:-justitia_app}:${JUSTITIA_APP_PASSWORD:-justitia_app_dev}@postgres:5432/${POSTGRES_DB:-justitia}
       JUSTITIA_MASTER_KEY: ${JUSTITIA_MASTER_KEY:-}
       APP_BASE_URL: ${APP_BASE_URL:-https://localhost}
@@ -59,6 +69,28 @@ services:
       interval: 10s
       timeout: 5s
       retries: 6
+
+  # Reads uploaded documents in the background. For a GPU, add docker-compose.gpu.yml.
+  worker:
+    build: { context: ., dockerfile: backend/Dockerfile, target: worker }
+    restart: unless-stopped
+    environment:
+      <<: *storage
+      DATABASE_URL: postgresql://${JUSTITIA_APP_USER:-justitia_app}:${JUSTITIA_APP_PASSWORD:-justitia_app_dev}@postgres:5432/${POSTGRES_DB:-justitia}
+      JUSTITIA_MASTER_KEY: ${JUSTITIA_MASTER_KEY:-}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-BAAI/bge-m3}
+      EMBEDDING_DEVICE: ${EMBEDDING_DEVICE:-cuda:0}
+      EMBEDDING_PRECISION: ${EMBEDDING_PRECISION:-fp16}
+      OCR_MODEL_ID: ${OCR_MODEL_ID:-PaddlePaddle/PaddleOCR-VL-1.6}
+      OCR_DEVICE: ${OCR_DEVICE:-cuda:0}
+      OCR_CONFIDENCE_THRESHOLD: ${OCR_CONFIDENCE_THRESHOLD:-0.75}
+      OCR_RENDER_DPI: ${OCR_RENDER_DPI:-200}
+      TEXT_LAYER_MIN_CHARS: ${TEXT_LAYER_MIN_CHARS:-40}
+    volumes:
+      - justitia_models:/models
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      garage: { condition: service_started }
 
   web:
     build: ./frontend
@@ -80,15 +112,41 @@ services:
       api: { condition: service_healthy }
       web: { condition: service_started }
 
-  # Case file storage. Nothing writes to it until case intake gets its Garage backend.
+  # Case files, encrypted before they get here. Creates its own key and bucket on first start.
   garage:
-    image: dxflrs/garage:v2.1.0
+    image: dxflrs/garage:v2.6.0
+    command: ["/garage", "server", "--single-node", "--default-bucket"]
     restart: unless-stopped
     environment:
+      GARAGE_DEFAULT_ACCESS_KEY: ${GARAGE_ACCESS_KEY:-}
+      GARAGE_DEFAULT_SECRET_KEY: ${GARAGE_SECRET_KEY:-}
+      GARAGE_DEFAULT_BUCKET: ${GARAGE_BUCKET:-justitia-cases}
       GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET:-}
+    # For an API or worker that runs outside Docker on this machine.
+    ports:
+      - "127.0.0.1:${GARAGE_PORT:-3900}:3900"
     volumes:
       - ./deploy/garage.toml:/etc/garage.toml:ro
       - justitia_garage:/var/lib/garage
+
+  # Writes the encrypted backups that the Admin starts. Has the admin login, like migrate.
+  backup:
+    build: { context: ., dockerfile: backend/Dockerfile, target: api }
+    command: ["python", "-m", "backend.backup.run_service"]
+    user: root  # so that it can write to BACKUP_PATH, whoever owns that folder
+    restart: unless-stopped
+    environment:
+      <<: *storage
+      DATABASE_ADMIN_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-justitia_dev_admin}@postgres:5432/${POSTGRES_DB:-justitia}
+      JUSTITIA_MASTER_KEY: ${JUSTITIA_MASTER_KEY:-}
+      BACKUP_DIR: /backups
+      BACKUP_PASSPHRASE: ${BACKUP_PASSPHRASE:-}
+      BACKUP_KEEP_DAYS: ${BACKUP_KEEP_DAYS:-30}
+    volumes:
+      - ${BACKUP_PATH:-./data/backups}:/backups
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      garage: { condition: service_started }
 
   # Development only: catches every email at http://localhost:8025 instead of sending it.
   mailpit:
@@ -102,3 +160,4 @@ volumes:
   justitia_pgdata:
   justitia_caddy:
   justitia_garage:
+  justitia_models:
