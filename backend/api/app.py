@@ -10,7 +10,7 @@ from slowapi.errors import RateLimitExceeded
 
 from backend.api.config import get_settings
 from backend.api.errors import install_error_handlers
-from backend.api.routes import admin, auth, cases, dashboard, me, research
+from backend.api.routes import admin, auth, cases, dashboard, documents, me, research
 from backend.db.connection import db_session
 
 # Invitation and reset tokens are part of the path, so request lines must not be logged.
@@ -37,7 +37,7 @@ def create_app() -> FastAPI:
         return response
 
     api = APIRouter(prefix="/api")
-    for module in (auth, me, admin, cases, dashboard, research):
+    for module in (auth, me, admin, cases, documents, dashboard, research):
         api.include_router(module.router)
 
     @api.get("/health")

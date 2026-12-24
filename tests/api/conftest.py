@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import base64
 import os
 import re
 from urllib.parse import urlsplit, urlunsplit
@@ -12,12 +11,10 @@ import pytest
 from psycopg import sql
 from psycopg.rows import dict_row
 
-os.environ.setdefault("JUSTITIA_MASTER_KEY", base64.b64encode(b"k" * 32).decode())
-
-from backend.api.routes.auth import limiter  # noqa: E402
-from backend.db import connection  # noqa: E402
-from backend.db.migrate import run_migrations  # noqa: E402
-from tests.api.people import Person  # noqa: E402
+from backend.api.routes.auth import limiter
+from backend.db import connection
+from backend.db.migrate import run_migrations
+from tests.api.people import Person
 
 TEST_DB = f"justitia_api_test_{os.getpid()}"  # test files can run side by side
 
