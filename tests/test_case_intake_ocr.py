@@ -17,22 +17,25 @@ import numpy as np
 from PIL import Image
 
 from backend.cases import (
-    BackgroundIngestionQueue,
     CaseCreate,
     CaseDocumentProcessor,
     CaseRepository,
+    IngestionWorker,
     OCRPageResult,
     OCRWordBox,
     PreExtractedPage,
     detect_handwriting_heuristic,
     list_document_pages,
     parse_spotting_output,
+    save_page_correction,
 )
 from backend.db.connection import admin_connection, close_pool, db_session
 from backend.rag.retrieval.hybrid import HybridRetriever
 from backend.storage import LocalFileStorage
+from tests.case_fixtures import create_people, remove_people
 
 TEST_PREFIX = "test_m32_"
+SENIOR = f"{TEST_PREFIX}senior"
 DEMO_DIR = Path("data/demo_cases/major_sinha")
 FIR_PDF = DEMO_DIR / "01_FIR_BP_Form_27_Bangla_Scanned.pdf"
 SEIZURE_PDF = DEMO_DIR / "02_Seizure_Lists_and_GD_Records.pdf"
@@ -157,8 +160,9 @@ class TestCaseIntakeOCRAndEmbeddingDB(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.storage = LocalFileStorage(self._tmpdir.name)
-        self.repo = CaseRepository(storage=self.storage)
+        self.repo = CaseRepository(storage=self.storage, user_id=SENIOR)
         self._cleanup_db()
+        create_people(**{SENIOR: "senior"})
 
     def tearDown(self) -> None:
         self._cleanup_db()
@@ -176,6 +180,7 @@ class TestCaseIntakeOCRAndEmbeddingDB(unittest.TestCase):
                     cur.execute("DELETE FROM passages WHERE case_id LIKE %s OR doc_id LIKE %s", (like_pat, like_pat))
                     cur.execute("DELETE FROM legal_documents WHERE case_id LIKE %s OR doc_id LIKE %s", (like_pat, like_pat))
                     cur.execute("DELETE FROM cases WHERE case_id LIKE %s", (like_pat,))
+        remove_people(TEST_PREFIX)
 
     def _make_case(self, suffix: str) -> str:
         cid = f"{TEST_PREFIX}{suffix}"
@@ -216,7 +221,7 @@ class TestCaseIntakeOCRAndEmbeddingDB(unittest.TestCase):
         self.assertEqual(ocr.calls, [1, 2], "Both 0-text scanned FIR pages must route to OCR")
         self.assertAlmostEqual(done_fir.ocr_avg_confidence, 0.91, places=3)
 
-        pages = list_document_pages(cid, d_fir.doc_id)
+        pages = list_document_pages(cid, d_fir.doc_id, user_id=SENIOR)
         self.assertEqual(len(pages), 2)
         for p in pages:
             self.assertEqual(p.source_mode, "ocr")
@@ -244,7 +249,7 @@ class TestCaseIntakeOCRAndEmbeddingDB(unittest.TestCase):
         self.assertEqual(done.status, "done")
         self.assertEqual(ocr.calls, [2], "Only page 2 marked needs_ocr=True should invoke OCR")
 
-        pages = list_document_pages(cid, d_fir.doc_id)
+        pages = list_document_pages(cid, d_fir.doc_id, user_id=SENIOR)
         self.assertEqual(pages[0].source_mode, "text_layer")
         self.assertEqual(pages[1].source_mode, "ocr")
 
@@ -269,55 +274,48 @@ class TestCaseIntakeOCRAndEmbeddingDB(unittest.TestCase):
         self.assertTrue(res.has_handwriting)
 
         corrected_str = "GD Entry 1088 is blank in the Teknaf Police Station register."
-        page, updated_doc = proc.correct_page_and_reindex(
+        page = save_page_correction(
+            self.repo,
             cid,
             doc.doc_id,
             1,
             corrected_str,
-            corrected_by=f"{TEST_PREFIX}junior",
+            corrected_by=SENIOR,
             clear_review_flag=True,
         )
+        updated_doc = proc.reindex_document(cid, doc.doc_id)
         self.assertIn("rough ocr text", page.raw_text)
         self.assertEqual(page.corrected_text, corrected_str)
         self.assertEqual(page.effective_text, corrected_str)
         self.assertFalse(page.needs_review)
         self.assertEqual(updated_doc.status, "done")
 
-        with db_session(case_id=cid) as conn:
+        with db_session(case_id=cid, user_id=SENIOR) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT text FROM passages WHERE doc_id = %s", (doc.doc_id,))
                 rows = cur.fetchall()
         self.assertTrue(rows)
         self.assertIn("GD Entry 1088", rows[0][0])
 
-    def test_failure_retry_and_background_queue(self) -> None:
+    def test_failure_retry_and_worker_queue(self) -> None:
         cid = self._make_case("retry")
         ocr = _FakeOCRBackend(confidence=0.88, fail_times=1)
-        proc = CaseDocumentProcessor(self.repo, ocr_backend=ocr, embedder=_FakeEmbedder())
+        worker = IngestionWorker(self.storage, ocr_backend=ocr, embedder=_FakeEmbedder())
         doc = self.repo.register_document(
             cid, "scan.png", _make_png_bytes(), doc_type="seizure_list", doc_id=f"{TEST_PREFIX}retry_doc"
         )
 
-        failed = proc.process_document(cid, doc.doc_id, raise_on_error=False)
+        self.assertTrue(worker.run_once())
+        failed = self.repo.get_document(cid, doc.doc_id)
         self.assertEqual(failed.status, "failed")
         self.assertIn("RuntimeError", failed.error_message or "")
+        self.assertFalse(worker.run_once(), "A failed document waits for a person")
 
-        retried = proc.retry_document(cid, doc.doc_id)
+        self.repo.retry_document(cid, doc.doc_id)
+        self.assertTrue(worker.run_once())
+        retried = self.repo.get_document(cid, doc.doc_id)
         self.assertEqual(retried.status, "done")
         self.assertIsNone(retried.error_message)
-
-        # BackgroundIngestionQueue runs non-blocking on worker thread (NFR-10)
-        d2 = self.repo.register_document(
-            cid, SEIZURE_PDF.name, SEIZURE_PDF.read_bytes(), doc_type="seizure_list", doc_id=f"{TEST_PREFIX}bg_doc"
-        )
-        queue = BackgroundIngestionQueue(proc, max_workers=1)
-        try:
-            queue.enqueue(cid, d2.doc_id)
-            results = queue.wait_all(timeout=30.0)
-        finally:
-            queue.shutdown(wait=True)
-        self.assertEqual(len(results), 1)
-        self.assertEqual(results[0].status, "done")
 
     def test_hybrid_retriever_enforces_local_only_and_case_rls(self) -> None:
         self.assertTrue(SEIZURE_PDF.exists())
@@ -347,6 +345,7 @@ class TestCaseIntakeOCRAndEmbeddingDB(unittest.TestCase):
         res_a = retriever.search(
             "Seizure List GD checkpoint",
             case_id=case_a,
+                user_id=SENIOR,
             filters={"source_type": "case_doc"},
             top_k=10,
         )
@@ -358,6 +357,7 @@ class TestCaseIntakeOCRAndEmbeddingDB(unittest.TestCase):
         res_canary = retriever.search(
             CANARY_TOKEN,
             case_id=case_a,
+                user_id=SENIOR,
             filters={"source_type": "case_doc"},
             top_k=10,
         )
@@ -371,6 +371,7 @@ class TestCaseIntakeOCRAndEmbeddingDB(unittest.TestCase):
         res_b = retriever.search(
             "Seizure List GD checkpoint",
             case_id=case_b,
+                user_id=SENIOR,
             filters={"source_type": "case_doc"},
             top_k=10,
         )

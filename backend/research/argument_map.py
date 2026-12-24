@@ -1163,73 +1163,15 @@ class ArgumentMapService:
                 else:
                     target_vid = version_id
 
-                # Load active corrections, arguments, and links inside the SAME transaction.
-                cur.execute(
-                    "SELECT * FROM advocate_corrections WHERE case_id = %s AND reverted_at IS NULL",
-                    (case_id,),
+                impacts, exp_excl, exp_disp = self._update_impacts(
+                    cur,
+                    case_id,
+                    target_vid,
+                    doc_rows=all_docs,
+                    claim_rows=claim_rows,
+                    ev_rows=ev_rows,
+                    case_passages=case_passages,
                 )
-                active_corrs = list(cur.fetchall())
-                cur.execute(
-                    "SELECT * FROM case_arguments WHERE case_id = %s AND version_id = %s",
-                    (case_id, target_vid),
-                )
-                arg_rows = list(cur.fetchall())
-                cur.execute(
-                    "SELECT * FROM argument_premise_links WHERE case_id = %s AND version_id = %s",
-                    (case_id, target_vid),
-                )
-                link_rows = list(cur.fetchall())
-
-                safe_claims = [c for c in claim_rows if str(c["doc_id"]) not in local_doc_ids]
-                safe_ev = [e for e in ev_rows if str(e["doc_id"]) not in local_doc_ids]
-                safe_passages = [p for p in case_passages if not p["is_local_only"]]
-
-                direct_excl, direct_disp, _, _ = self._extract_premise_correction_state(active_corrs)
-                exp_excl, exp_disp = expand_excluded_premises(
-                    direct_excl,
-                    direct_disp,
-                    claims_rows=safe_claims,
-                    evidence_rows=safe_ev,
-                    case_passages_rows=safe_passages,
-                )
-
-                backing_doc: dict[tuple[str, str], str] = {}
-                for did in case_doc_ids:
-                    backing_doc[("document", did)] = did
-                for c in safe_claims:
-                    backing_doc[("claim", str(c["claim_id"]))] = str(c["doc_id"])
-                for e in safe_ev:
-                    backing_doc[("evidence", str(e["evidence_id"]))] = str(e["doc_id"])
-                for p in safe_passages:
-                    backing_doc[("passage", str(p["passage_id"]))] = str(p["doc_id"])
-
-                impacts = compute_premise_impact(
-                    arg_rows,
-                    link_rows,
-                    expanded_excluded_ids=exp_excl,
-                    expanded_disputed_ids=exp_disp,
-                    case_doc_ids=case_doc_ids,
-                    backing_doc_by_premise=backing_doc,
-                )
-
-                # Update only changed rows so Migration 013 trigger notifies cleanly without dupes.
-                arg_by_id = {str(r["argument_id"]): r for r in arg_rows}
-                for im in impacts:
-                    old_row = arg_by_id[im.argument_id]
-                    old_status = str(old_row["impact_status"])
-                    old_aff = sorted(str(x) for x in (old_row.get("affected_by_premise_ids") or []))
-                    new_aff = sorted(im.affected_by_premise_ids)
-                    if old_status != im.impact_status or old_aff != new_aff:
-                        cur.execute(
-                            """
-                            UPDATE case_arguments
-                            SET impact_status = %s,
-                                affected_by_premise_ids = %s,
-                                updated_at = now()
-                            WHERE case_id = %s AND argument_id = %s
-                            """,
-                            (im.impact_status, new_aff, case_id, im.argument_id),
-                        )
 
         elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         compromised = [im.argument_id for im in impacts if im.impact_status == "compromised"]
@@ -1264,6 +1206,160 @@ class ArgumentMapService:
             unaffected_argument_ids=unaffected,
             elapsed_ms=elapsed_ms,
         )
+
+    @staticmethod
+    def _update_impacts(
+        cur: Any,
+        case_id: str,
+        version_id: str,
+        *,
+        doc_rows: Sequence[Mapping[str, Any]],
+        claim_rows: Sequence[Mapping[str, Any]],
+        ev_rows: Sequence[Mapping[str, Any]],
+        case_passages: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[ArgumentImpactItem], set[str], set[str]]:
+        """Recompute and store every argument's impact status. Returns impacts, excluded and disputed ids."""
+        local_doc_ids = {str(r["doc_id"]) for r in doc_rows if r["local_only"]}
+        case_doc_ids = {str(r["doc_id"]) for r in doc_rows if not r["local_only"]}
+
+        # Load active corrections, arguments, and links inside the SAME transaction.
+        cur.execute(
+            "SELECT * FROM advocate_corrections WHERE case_id = %s AND reverted_at IS NULL",
+            (case_id,),
+        )
+        active_corrs = list(cur.fetchall())
+        cur.execute(
+            "SELECT * FROM case_arguments WHERE case_id = %s AND version_id = %s",
+            (case_id, version_id),
+        )
+        arg_rows = list(cur.fetchall())
+        cur.execute(
+            "SELECT * FROM argument_premise_links WHERE case_id = %s AND version_id = %s",
+            (case_id, version_id),
+        )
+        link_rows = list(cur.fetchall())
+
+        safe_claims = [c for c in claim_rows if str(c["doc_id"]) not in local_doc_ids]
+        safe_ev = [e for e in ev_rows if str(e["doc_id"]) not in local_doc_ids]
+        safe_passages = [p for p in case_passages if not p["is_local_only"]]
+
+        direct_excl, direct_disp, _, _ = ArgumentMapService._extract_premise_correction_state(active_corrs)
+        exp_excl, exp_disp = expand_excluded_premises(
+            direct_excl,
+            direct_disp,
+            claims_rows=safe_claims,
+            evidence_rows=safe_ev,
+            case_passages_rows=safe_passages,
+        )
+
+        backing_doc: dict[tuple[str, str], str] = {}
+        for did in case_doc_ids:
+            backing_doc[("document", did)] = did
+        for c in safe_claims:
+            backing_doc[("claim", str(c["claim_id"]))] = str(c["doc_id"])
+        for e in safe_ev:
+            backing_doc[("evidence", str(e["evidence_id"]))] = str(e["doc_id"])
+        for p in safe_passages:
+            backing_doc[("passage", str(p["passage_id"]))] = str(p["doc_id"])
+
+        impacts = compute_premise_impact(
+            arg_rows,
+            link_rows,
+            expanded_excluded_ids=exp_excl,
+            expanded_disputed_ids=exp_disp,
+            case_doc_ids=case_doc_ids,
+            backing_doc_by_premise=backing_doc,
+        )
+
+        # Update only changed rows so Migration 013 trigger notifies cleanly without dupes.
+        arg_by_id = {str(r["argument_id"]): r for r in arg_rows}
+        for im in impacts:
+            old_row = arg_by_id[im.argument_id]
+            old_status = str(old_row["impact_status"])
+            old_aff = sorted(str(x) for x in (old_row.get("affected_by_premise_ids") or []))
+            new_aff = sorted(im.affected_by_premise_ids)
+            if old_status != im.impact_status or old_aff != new_aff:
+                cur.execute(
+                    """
+                    UPDATE case_arguments
+                    SET impact_status = %s,
+                        affected_by_premise_ids = %s,
+                        updated_at = now()
+                    WHERE case_id = %s AND argument_id = %s
+                    """,
+                    (im.impact_status, new_aff, case_id, im.argument_id),
+                )
+        return impacts, exp_excl, exp_disp
+
+    def flag_deleted_document(self, cur: Any, case_id: str, doc_id: str, *, user_id: str | None) -> int:
+        """Flag the arguments that rely on a document about to be deleted (FR-30).
+
+        Runs in the transaction that deletes it, while its claims and passages still exist.
+        Each lost premise is recorded as excluded, so later recalculations keep the flag.
+        """
+        cur.execute(
+            "SELECT version_id FROM case_analysis_versions WHERE case_id = %s ORDER BY version_number DESC LIMIT 1",
+            (case_id,),
+        )
+        version = cur.fetchone()
+        if version is None:
+            return 0
+        rows: dict[str, list[dict[str, Any]]] = {}
+        for table, columns in (
+            ("case_documents", "doc_id, local_only"),
+            ("case_claims", "claim_id, doc_id, passage_id"),
+            ("case_evidence_items", "evidence_id, doc_id, passage_id"),
+            ("passages", "passage_id, doc_id, is_local_only"),
+        ):
+            cur.execute(f"SELECT {columns} FROM {table} WHERE case_id = %s", (case_id,))
+            rows[table] = list(cur.fetchall())
+        lost, _ = expand_excluded_premises(
+            {doc_id},
+            set(),
+            claims_rows=rows["case_claims"],
+            evidence_rows=rows["case_evidence_items"],
+            case_passages_rows=rows["passages"],
+        )
+        cur.execute(
+            """
+            SELECT DISTINCT target_type, target_id FROM argument_premise_links
+            WHERE case_id = %s AND version_id = %s AND rel_type = 'RELIES_ON' AND target_id = ANY(%s)
+            """,
+            (case_id, version["version_id"], list(lost)),
+        )
+        premises = cur.fetchall()
+        if not premises:
+            return 0
+        note = "The document was deleted."
+        cur.executemany(
+            """
+            INSERT INTO advocate_corrections (
+                correction_id, case_id, target_type, target_id, action, payload, note, created_by
+            ) VALUES (%s, %s, %s, %s, 'dismiss', %s, %s, %s)
+            """,
+            [
+                (
+                    f"cor_{uuid.uuid4().hex}",
+                    case_id,
+                    premise["target_type"],
+                    premise["target_id"],
+                    Jsonb({"status": "excluded", "premise_type": premise["target_type"], "reason": note}),
+                    note,
+                    user_id,
+                )
+                for premise in premises
+            ],
+        )
+        impacts, _, _ = self._update_impacts(
+            cur,
+            case_id,
+            str(version["version_id"]),
+            doc_rows=rows["case_documents"],
+            claim_rows=rows["case_claims"],
+            ev_rows=rows["case_evidence_items"],
+            case_passages=rows["passages"],
+        )
+        return sum(1 for impact in impacts if impact.impact_status != "unaffected")
 
     def exclude_premise(
         self,

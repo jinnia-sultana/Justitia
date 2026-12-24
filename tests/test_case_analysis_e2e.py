@@ -33,8 +33,10 @@ from backend.db.connection import admin_connection, close_pool, db_session
 from backend.rag.grounding.citation_verifier import detect_verdict_or_probability_language
 from backend.rag.grounding.rag_qa import LLMResponse
 from backend.storage import LocalFileStorage
+from tests.case_fixtures import create_people, remove_people
 
 TEST_PREFIX = "test_m35_"
+SENIOR = f"{TEST_PREFIX}senior"
 DEMO_DIR = Path("data/demo_cases/major_sinha")
 CANARY_TOKEN = "JUSTITIA-LOCAL-ONLY-CANARY-9481"
 
@@ -107,14 +109,15 @@ class TestCaseAnalysisE2E(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.storage = LocalFileStorage(self._tmpdir.name)
-        self.repo = CaseRepository(storage=self.storage)
-        self.corr_repo = AdvocateCorrectionRepository()
+        self.repo = CaseRepository(storage=self.storage, user_id=SENIOR)
+        self.corr_repo = AdvocateCorrectionRepository(user_id=SENIOR)
         self.processor = CaseDocumentProcessor(
             self.repo,
             ocr_backend=_FakeFIROCR(),
             embedder=_FakeEmbedder(),
         )
         self._cleanup_db()
+        create_people(**{SENIOR: "senior"})
 
     def tearDown(self) -> None:
         self._cleanup_db()
@@ -132,6 +135,7 @@ class TestCaseAnalysisE2E(unittest.TestCase):
                     cur.execute("DELETE FROM passages WHERE case_id LIKE %s OR doc_id LIKE %s", (like_pat, like_pat))
                     cur.execute("DELETE FROM legal_documents WHERE case_id LIKE %s OR doc_id LIKE %s", (like_pat, like_pat))
                     cur.execute("DELETE FROM cases WHERE case_id LIKE %s", (like_pat,))
+        remove_people(TEST_PREFIX)
 
     def _create_major_sinha_case(self, case_id: str) -> dict[str, str]:
         self.repo.create_case(
@@ -154,7 +158,7 @@ class TestCaseAnalysisE2E(unittest.TestCase):
                     "penal_code:34",
                 ],
                 jurisdiction="BD",
-                owner_user_id=f"{TEST_PREFIX}senior",
+                owner_user_id=SENIOR,
             ),
             case_id=case_id,
         )
@@ -313,17 +317,17 @@ class TestCaseAnalysisE2E(unittest.TestCase):
             return LLMResponse(content=json.dumps(payload), total_tokens=90, model="mock")
 
         llm = _ScriptedLLM(_extract_handler)
-        ext_summary = CaseExtractor(llm_client=llm).extract_case(case_a)
+        ext_summary = CaseExtractor(user_id=SENIOR, llm_client=llm).extract_case(case_a)
         self.assertEqual(ext_summary.status, "completed")
         self.assertGreaterEqual(ext_summary.skipped_local_only, 1)
 
-        analyzer = CaseAnalyzer()
+        analyzer = CaseAnalyzer(user_id=SENIOR)
         summary = analyzer.run_analysis(case_a)
 
         # 1. Zero canary leak anywhere (FR-29)
         for p in llm.prompts:
             self.assertNotIn(CANARY_TOKEN, p)
-        self.assertNotIn(CANARY_TOKEN, json.dumps(list_extraction_snapshots(case_a), default=str))
+        self.assertNotIn(CANARY_TOKEN, json.dumps(list_extraction_snapshots(case_a, user_id=SENIOR), default=str))
         self.assertNotIn(CANARY_TOKEN, json.dumps(summary, default=str))
         self.assertEqual(summary["stats"]["local_only_docs_excluded"], 1)
 
@@ -375,7 +379,7 @@ class TestCaseAnalysisE2E(unittest.TestCase):
                 action="status_override",
                 payload={"claim_status": "admitted"},
                 note="Confirmed by counsel notes.",
-                created_by=f"{TEST_PREFIX}senior",
+                created_by=SENIOR,
             ),
         )
         summary_rebuilt = analyzer.run_analysis(case_a)
@@ -411,7 +415,7 @@ class TestCaseAnalysisE2E(unittest.TestCase):
         self.assertEqual(summary_b["stats"]["claims"], 0)
         self.assertEqual(summary_b["stats"]["procedural_flags"], 0)
         self.assertEqual(summary_b["stats"]["missing_documents"], 0)
-        with db_session(case_id=case_b) as conn:
+        with db_session(case_id=case_b, user_id=SENIOR) as conn:
             with conn.cursor() as cur:
                 for tbl in ("case_gaps", "case_procedural_flags", "advocate_corrections"):
                     cur.execute(f"SELECT COUNT(*) FROM {tbl} WHERE case_id = %s", (case_a,))

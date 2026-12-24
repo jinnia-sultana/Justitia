@@ -19,8 +19,10 @@ from backend.cases.errors import (
     CaseClosedError,
     CaseConfirmationError,
     CaseNotFoundError,
+    CasePermissionError,
     CaseWorkspaceError,
     DocumentNotFoundError,
+    DocumentStateError,
     DocumentValidationError,
 )
 from backend.cases.extraction_schemas import (
@@ -99,14 +101,13 @@ from backend.cases.validation import (
     get_max_upload_bytes,
     validate_upload_file,
 )
-from backend.cases.worker import BackgroundIngestionQueue, CaseDocumentProcessor
+from backend.cases.worker import CaseDocumentProcessor, IngestionWorker
 
 __all__ = [
     "ALLOWED_MIME_TYPES",
     "AdvocateCorrectionCreate",
     "AdvocateCorrectionRecord",
     "AdvocateCorrectionRepository",
-    "BackgroundIngestionQueue",
     "CaseAnalyzer",
     "CaseClosedError",
     "CaseConfirmationError",
@@ -120,6 +121,7 @@ __all__ = [
     "CaseMemberRecord",
     "CaseMemberRole",
     "CaseNotFoundError",
+    "CasePermissionError",
     "CaseProgressSummary",
     "CaseRecord",
     "CaseRepository",
@@ -135,6 +137,7 @@ __all__ = [
     "DEFAULT_MAX_UPLOAD_BYTES",
     "DatePrecision",
     "DocumentNotFoundError",
+    "DocumentStateError",
     "DocumentStatus",
     "DocumentType",
     "DocumentValidationError",
@@ -145,6 +148,7 @@ __all__ = [
     "GapDetectionResult",
     "GapDetector",
     "GraphClaimInput",
+    "IngestionWorker",
     "OCRBackend",
     "OCRPageResult",
     "OCRWordBox",

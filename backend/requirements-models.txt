@@ -1,0 +1,8 @@
+# For the machine that runs backend.cases.run_worker, on top of requirements.txt.
+# On Windows, or for another CUDA version, install torch from pytorch.org first.
+torch>=2.6
+torchvision>=0.21
+transformers>=5.0
+accelerate>=1.2
+einops>=0.8
+sentencepiece>=0.2
