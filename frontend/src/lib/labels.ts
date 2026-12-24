@@ -19,10 +19,26 @@ export const NOTIFICATION: Record<string, string> = {
   pages_need_review: "Pages need OCR review",
   research_finished: "A research task finished",
   research_stopped: "A research task stopped",
-  arguments_flagged: "Arguments were flagged after a provision change",
+  arguments_flagged: "Arguments were flagged for another check",
   library_updated: "The legal library was updated",
   backup_finished: "A backup finished",
   backup_failed: "A backup failed",
+};
+
+export const DOCUMENT_TYPE: Record<string, string> = {
+  fir: "FIR",
+  charge_sheet: "Charge sheet",
+  s161_statement: "Statement, CrPC s.161",
+  s164_statement: "Statement, CrPC s.164",
+  seizure_list: "Seizure list",
+  gd_record: "GD record",
+  medical_report: "Medical report",
+  post_mortem_report: "Post-mortem report",
+  inquest_report: "Inquest report",
+  deposition: "Deposition",
+  defence_submission: "Defence submission",
+  memo: "Memo",
+  other: "Other",
 };
 
 const ACTION: Record<string, string> = {
@@ -45,6 +61,7 @@ const ACTION: Record<string, string> = {
   "user.reactivate": "Reactivated a user",
   "user.unlock": "Unlocked a user",
   "user.send_reset_link": "Sent a login-reset link",
+  "backup.start": "Started a backup",
   "case.create": "Created a case",
   "case.open": "Opened a case",
   "case.edit": "Edited case details",
@@ -53,6 +70,16 @@ const ACTION: Record<string, string> = {
   "case.grant_access": "Gave case access",
   "case.remove_access": "Removed case access",
   "case.transfer": "Transferred a case",
+  "case.delete": "Deleted a case",
+  "document.upload": "Uploaded a document",
+  "document.view_page": "Read a document page",
+  "document.download": "Downloaded a document",
+  "document.change_type": "Changed a document's type",
+  "document.mark_local_only": "Marked a document local only",
+  "document.unmark_local_only": "Removed a local only mark",
+  "document.retry": "Retried a document",
+  "document.correct_page": "Corrected a document page",
+  "document.delete": "Deleted a document",
 };
 
 const RESULT: Record<string, string> = {
@@ -71,6 +98,7 @@ export const resultLabel = (result: string) => RESULT[result] ?? result;
 export const number = (value: number) => value.toLocaleString("en-GB");
 export const seconds = (ms: number) => `${(ms / 1000).toLocaleString("en-GB", { maximumFractionDigits: 1 })} s`;
 export const dollars = (value: number) => `$${value.toFixed(2)}`;
+export const megabytes = (bytes: number) => `${Math.max(bytes / 1024 ** 2, 0.1).toLocaleString("en-GB", { maximumFractionDigits: 1 })} MB`;
 export const when = (iso: string) =>
   new Date(iso).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
 export const day = (iso: string) =>

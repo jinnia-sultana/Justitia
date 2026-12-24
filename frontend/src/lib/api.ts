@@ -17,6 +17,8 @@ function csrfToken(): string {
   return document.cookie.match(/(?:^|; )justitia_csrf=([^;]*)/)?.[1] ?? "";
 }
 
+const offline = () => new ApiError(0, "offline", "Justitia could not be reached. Check your connection and try again.");
+
 export async function api<T = void>(method: string, path: string, body?: unknown): Promise<T> {
   let response: Response;
   try {
@@ -29,18 +31,37 @@ export async function api<T = void>(method: string, path: string, body?: unknown
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
-    throw new ApiError(0, "offline", "Justitia could not be reached. Check your connection and try again.");
+    throw offline();
   }
   if (response.ok) return response.status === 204 ? (undefined as T) : response.json();
-  const error = (await response.json().catch(() => null))?.error;
+  throw refusal(response.status, await response.json().catch(() => null));
+}
+
+/** What the server's error means here. Sends the browser to sign-in when the session is over. */
+function refusal(status: number, body: { error?: { code: string; message: string; field: string | null } } | null) {
+  const error = body?.error;
   if (error?.code === "signed_out") window.location.assign("/login?ended=1");
   if (error?.code === "reenroll_2fa") window.location.assign("/setup-2fa");
-  throw new ApiError(
-    response.status,
+  return new ApiError(
+    status,
     error?.code ?? "unknown",
     error?.message ?? "Something went wrong on the server. Try again.",
     error?.field,
   );
+}
+
+/** Sends a form with files. Unlike fetch, this can report how much has been sent, from 0 to 1. */
+export function upload(path: string, form: FormData, onProgress: (sent: number) => void): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const request = new XMLHttpRequest();
+    request.open("POST", `/api${path}`);
+    request.setRequestHeader("x-csrf-token", csrfToken());
+    request.responseType = "json";
+    request.upload.onprogress = (event) => onProgress(event.loaded / event.total);
+    request.onload = () => (request.status < 300 ? resolve() : reject(refusal(request.status, request.response)));
+    request.onerror = () => reject(offline());
+    request.send(form);
+  });
 }
 
 export function useLoad<T>(path: string | null) {

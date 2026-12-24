@@ -1,11 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import type { ReactNode } from "react";
+import { type ReactNode, useEffect } from "react";
 import { LoadError, PageTitle, useMe } from "@/components/Shell";
-import { Empty, Tag } from "@/components/ui";
+import { Alert, Empty, Tag, useSubmit } from "@/components/ui";
 import { api, useLoad } from "@/lib/api";
-import { ACCESS, actionLabel, day, dollars, NOTIFICATION, number, resultLabel, ROLE, seconds, when, words } from "@/lib/labels";
+import { ACCESS, actionLabel, day, dollars, megabytes, NOTIFICATION, number, resultLabel, ROLE, seconds, when, words } from "@/lib/labels";
 import type { AdminCase, CaseRow, Panels } from "@/lib/types";
 
 function Panel({ title, wide, action, children }: { title: string; wide?: boolean; action?: ReactNode; children: ReactNode }) {
@@ -79,12 +79,37 @@ function AllCases({ cases }: { cases: AdminCase[] }) {
   );
 }
 
-const Doc = ({ doc, children }: { doc: { filename: string; case_id: string; case_name: string }; children: ReactNode }) => (
+const Doc = ({ doc, children }: { doc: { doc_id: string; filename: string; case_id: string; case_name: string }; children: ReactNode }) => (
   <li>
-    <div><Link href={`/cases/${doc.case_id}`}>{doc.filename}</Link><small>{doc.case_name}</small></div>
+    <div><Link href={`/cases/${doc.case_id}/documents/${doc.doc_id}`}>{doc.filename}</Link><small>{doc.case_name}</small></div>
     {children}
   </li>
 );
+
+function Backup({ newest, last_finished: last, reload }: NonNullable<Panels["installation"]>["backup"] & { reload: () => void }) {
+  const { busy, run, formError } = useSubmit();
+  const active = newest?.status === "queued" || newest?.status === "running";
+  useEffect(() => {
+    if (!active) return;
+    const timer = setInterval(reload, 4000);
+    return () => clearInterval(timer);
+  }, [active, reload]);
+  const start = () => run(async () => {
+    await api("POST", "/admin/backups");
+    reload();
+  });
+  return (
+    <>
+      <h3>Backup</h3>
+      <p>{last ? `The last backup finished on ${when(last.finished_at)}: ${last.file_name}, ${megabytes(last.size_bytes)}.` : "There is no backup yet."}</p>
+      {newest?.status === "failed" && <Alert>The backup started on {when(newest.created_at)} failed. {newest.error}</Alert>}
+      <Alert>{formError}</Alert>
+      <button type="button" disabled={busy || active} onClick={() => void start()}>
+        {newest?.status === "queued" ? "Waiting to start" : active ? "Backing up" : "Back up now"}
+      </button>
+    </>
+  );
+}
 
 export default function DashboardPage() {
   const me = useMe();
@@ -208,8 +233,8 @@ export default function DashboardPage() {
             <dl className="facts">
               <div><dt>Legal library</dt><dd>{number(p.installation.library.provisions)} provisions, {number(p.installation.library.judgments)} judgments</dd></div>
               <div><dt>Library last updated</dt><dd>{p.installation.library.updated_at ? day(p.installation.library.updated_at) : "Not loaded yet"}</dd></div>
-              <div><dt>Backup</dt><dd>Justitia does not make backups yet</dd></div>
             </dl>
+            <Backup {...p.installation.backup} reload={reload} />
           </Panel>
         )}
       </div>

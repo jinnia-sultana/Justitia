@@ -12,6 +12,7 @@
     "@fontsource-variable/noto-sans-bengali": "^5.3.1",
     "@fontsource-variable/source-sans-3": "^5.3.2",
     "next": "^16.5.3",
+    "pdfjs-dist": "^6.5.438",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

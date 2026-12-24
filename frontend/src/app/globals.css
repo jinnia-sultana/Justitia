@@ -33,14 +33,16 @@ button.danger { background: var(--bad); border-color: var(--bad); }
 button.link { background: none; border: 0; padding: 0; min-height: 32px; color: var(--blue); text-decoration: underline; text-underline-offset: 3px; font-weight: 500; text-align: left; }
 button.link[aria-current] { color: var(--ink); font-weight: 700; text-decoration: none; }
 label, legend { font-weight: 600; }
-input:not([type="checkbox"]), select { font: inherit; width: 100%; min-height: 46px; padding: 0.45rem 0.7rem; border: 1px solid #7d8398; border-radius: 6px; background: #fff; color: inherit; }
+input:not([type="checkbox"]), select, textarea { font: inherit; width: 100%; min-height: 46px; padding: 0.45rem 0.7rem; border: 1px solid #7d8398; border-radius: 6px; background: #fff; color: inherit; }
+input[type="file"] { padding: 0.55rem 0.7rem; }
+textarea { display: block; line-height: 1.6; resize: vertical; }
 input[aria-invalid="true"] { border: 2px solid var(--bad); }
 input.code { max-width: 11rem; font-size: 1.4rem; letter-spacing: 0.2em; font-variant-numeric: tabular-nums; }
 input[type="checkbox"] { width: 22px; height: 22px; margin: 1px 0 0; flex: none; accent-color: var(--blue); }
 .check { display: flex; gap: 0.65rem; font-weight: 400; padding-block: 0.35rem; cursor: pointer; }
 .field { margin-block: 1rem; }
 .field > label { display: block; margin-bottom: 0.25rem; }
-.field > .check { margin: 0; }
+.field > .check { display: flex; margin: 0; }
 .hint { color: var(--muted); font-size: 0.94rem; margin: 0 0 0.3rem; }
 .field-error { color: var(--bad); font-weight: 600; font-size: 0.97rem; margin: 0.3rem 0 0; }
 fieldset { border: 0; border-top: 1px solid var(--line); margin: 1.75rem 0 0; padding: 0; }
@@ -122,6 +124,13 @@ dd { margin: 0; overflow-wrap: anywhere; }
 .manage .actions { margin-bottom: 1.25rem; }
 .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 0 1rem; margin-bottom: 1rem; }
 .filters .field { margin-block: 0 0.75rem; }
+.review { margin-top: 1rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 1.5rem; align-items: start; }
+.review .field { margin-top: 0; }
+.review textarea { min-height: 32rem; }
+.scan { max-height: 85vh; overflow: auto; border: 1px solid var(--line); border-radius: 6px; background: var(--soft); }
+.scan img { display: block; width: 100%; height: auto; }
+details { margin-top: 1rem; }
+.original { white-space: pre-wrap; overflow-wrap: anywhere; }
 
 @media (max-width: 760px) {
   .entry { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
