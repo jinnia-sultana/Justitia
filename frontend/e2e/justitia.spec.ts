@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
 import { type Browser, expect, type Page, test } from "@playwright/test";
 import { type Account, completeSetup, emailedLink, enterPassword, expectAccessible, PASSWORD, signIn, sql, totp } from "./helpers";
 
@@ -81,6 +82,69 @@ test("a Senior creates a case and adds a Clerk", async () => {
   await senior.getByRole("button", { name: "Add" }).click();
   await expect(senior.getByText("Clerk, upload only")).toBeVisible();
   await expectAccessible(senior);
+});
+
+test("documents are uploaded, corrected and deleted with their case", async ({ browser }) => {
+  const writer = await newPage(browser);
+  await writer.setContent("<p>এজাহার নম্বর ০৯। The witness saw the vehicle stop at the checkpoint.</p>");
+  const pdf = await writer.pdf();
+  await writer.close();
+
+  await senior.goto("/cases/new");
+  await senior.getByLabel("Case name").fill("State v. Temporary");
+  await senior.getByRole("button", { name: "Create case" }).click();
+  await senior.getByRole("button", { name: "Upload" }).click();
+  await expect(senior.getByLabel("Files", { exact: true })).toHaveAccessibleDescription(/Choose at least one file/);
+  await senior.getByLabel("Files", { exact: true }).setInputFiles([
+    { name: "এজাহার.pdf", mimeType: "application/pdf", buffer: pdf },
+    { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("notes") },
+    { name: "fake.pdf", mimeType: "application/pdf", buffer: Buffer.from("not a pdf") },
+  ]);
+  await senior.getByRole("button", { name: "Upload" }).click();
+  await expect(senior.getByText("Not added: only PDF, JPEG and PNG files are accepted.")).toBeVisible();
+  await expect(senior.getByText(/^Not added: File contents do not match/)).toBeVisible();
+  await expect(senior.getByRole("link", { name: "এজাহার.pdf" })).toBeVisible();
+  await expect(senior.locator("tbody tr")).toHaveCount(1);
+  await expectAccessible(senior);
+  await shot(senior, "case-documents");
+  // The browser read the text layer, in Bangla too, and said where each run of text is.
+  expect(sql("SELECT browser_pages->0->>'text' FROM case_documents")).toMatch(/এজাহার.*checkpoint/);
+  expect(Number(sql("SELECT browser_pages->0->'word_boxes'->0->'bbox'->>1 FROM case_documents"))).toBeLessThan(0.2);
+
+  // The worker's result, written directly: the models do not run in this test.
+  sql(`
+    INSERT INTO case_document_pages (doc_id, case_id, page_number, needs_review, source_mode, raw_text)
+      SELECT doc_id, case_id, n, n = 2, 'ocr', 'page ' || n || ' as read' FROM case_documents, generate_series(1, 2) n;
+    UPDATE case_documents SET status = 'needs_review', page_count = 2;
+  `);
+  await senior.getByRole("link", { name: "এজাহার.pdf" }).click();
+  const [download] = await Promise.all([senior.waitForEvent("download"), senior.getByRole("link", { name: "Download" }).click()]);
+  expect(download.suggestedFilename()).toBe("এজাহার.pdf");
+  expect(readFileSync(await download.path()).equals(pdf)).toBe(true);
+  await expect(senior.getByLabel("Text of page 2")).toHaveValue("page 2 as read");
+  await expectAccessible(senior);
+  await senior.getByLabel("Text of page 2").fill("GD entry 1088 is blank.");
+  await senior.getByRole("button", { name: "Save text" }).click();
+  await expect(senior.getByText("Page 2 is saved.")).toBeVisible();
+  await expect(senior.getByText("page 2 as read")).toBeHidden();
+  await expect(senior.getByText("Queued")).toBeVisible();
+  await shot(senior, "document");
+  await senior.getByLabel("Local only").check();
+  await senior.getByLabel("Type", { exact: true }).selectOption({ label: "Seizure list" });
+  await expect.poll(() => sql("SELECT local_only, doc_type FROM case_documents")).toBe("t|seizure_list");
+  await senior.getByRole("button", { name: "Delete" }).click();
+  await senior.getByRole("button", { name: "Delete" }).click();
+  await expect(senior.getByText("No documents yet.")).toBeVisible();
+
+  await senior.getByRole("button", { name: "Delete case" }).click();
+  await senior.getByLabel("Type the case name to confirm").fill("State");
+  await senior.getByRole("button", { name: "Delete this case" }).click();
+  await expect(senior.getByLabel("Type the case name to confirm")).toHaveAccessibleDescription(/does not match/);
+  await expectAccessible(senior);
+  await senior.getByLabel("Type the case name to confirm").fill("State v. Temporary");
+  await senior.getByRole("button", { name: "Delete this case" }).click();
+  await expect(senior.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  expect(sql("SELECT count(*) FROM cases")).toBe("1");
 });
 
 test("each role sees its own panels and only its own cases", async ({ browser }) => {
@@ -216,6 +280,14 @@ test("a login reset and a password change both end other sessions", async ({ bro
   await expect(elsewhere.getByText("You are signed out.")).toBeVisible();
 });
 
+test("the Admin makes a backup", async () => {
+  await admin.goto("/dashboard");
+  await expect(admin.getByText("There is no backup yet.")).toBeVisible();
+  await admin.getByRole("button", { name: "Back up now" }).click();
+  await expect(admin.getByText(/The last backup finished on .*justitia-.*\.backup/)).toBeVisible({ timeout: 30_000 });
+  await expectAccessible(admin);
+});
+
 test("the audit log filters and the usage report adds up", async () => {
   await admin.goto("/admin/audit");
   await admin.getByLabel("Event").selectOption({ label: "Transferred a case" });
@@ -233,7 +305,7 @@ test("pages work on a phone and the dashboard loads within 2 seconds on a large 
   sql(`
     INSERT INTO cases (case_id, name, owner_user_id) SELECT 'c' || n, 'Case ' || n, (SELECT owner_user_id FROM cases LIMIT 1) FROM generate_series(1, 300) n;
     INSERT INTO case_documents (doc_id, case_id, filename, mime_type, file_size_bytes, sha256, storage_key, status)
-      SELECT 'x' || n, 'c' || (n % 300 + 1), 'f.pdf', 'application/pdf', 1, '', '', 'queued' FROM generate_series(1, 9000) n;
+      SELECT 'x' || n, 'c' || (n % 300 + 1), 'f.pdf', 'application/pdf', 1, '', '', 'done' FROM generate_series(1, 9000) n;
     INSERT INTO audit_log (action) SELECT 'auth.sign_in' FROM generate_series(1, 50000);
     UPDATE users SET locked_until = NULL;
   `);
