@@ -355,6 +355,16 @@ def index_case_document(
 
     with db_session(case_id=case_id, user_id=scoped_uid) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
+            # Embedding takes a while. Lock the document so that one deleted or marked
+            # local only in the meantime does not leave searchable text behind.
+            cur.execute(
+                "SELECT local_only FROM case_documents WHERE case_id = %s AND doc_id = %s FOR SHARE",
+                (case_id, doc_id),
+            )
+            current = cur.fetchone()
+            if current is None:
+                raise DocumentNotFoundError(f"Document not found: {doc_id}")
+            local_only = bool(current["local_only"])
             cur.execute(
                 """
                 INSERT INTO legal_documents (
@@ -399,7 +409,7 @@ def index_case_document(
                     doc.ocr_avg_confidence,
                     doc.sha256,
                     len(chunks),
-                    bool(doc.local_only),
+                    local_only,
                 ),
             )
 
@@ -453,10 +463,10 @@ def index_case_document(
                         chunk.year,
                         chunk.ocr_quality,
                         vec,
-                        bool(doc.local_only),
+                        local_only,
                     ),
                 )
-                if not doc.local_only:
+                if not local_only:
                     for key in chunk.canonical_section_keys:
                         cur.execute(
                             """
@@ -476,7 +486,7 @@ def index_case_document(
         pages=len(pages),
         passages=len(chunks),
         statute_refs=statute_ref_count,
-        local_only=bool(doc.local_only),
+        local_only=local_only,
         language=doc_lang,
         elapsed_ms=elapsed_ms,
     )
@@ -487,6 +497,6 @@ def index_case_document(
         "passages": len(chunks),
         "statute_refs": statute_ref_count,
         "language": doc_lang,
-        "local_only": bool(doc.local_only),
+        "local_only": local_only,
         "elapsed_ms": elapsed_ms,
     }

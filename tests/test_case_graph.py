@@ -32,8 +32,10 @@ from backend.cases import (
 from backend.db.connection import admin_connection, close_pool, db_session
 from backend.rag.grounding.rag_qa import LLMResponse
 from backend.storage import LocalFileStorage
+from tests.case_fixtures import create_people, remove_people
 
 TEST_PREFIX = "test_m34_"
+SENIOR = f"{TEST_PREFIX}senior"
 DEMO_DIR = Path("data/demo_cases/major_sinha")
 SEIZURE_PDF = DEMO_DIR / "02_Seizure_Lists_and_GD_Records.pdf"
 MEMO_PDF = DEMO_DIR / "08_Counsel_Strategy_Memo_LOCAL_ONLY.pdf"
@@ -264,9 +266,10 @@ class TestCaseGraphBuilderDB(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.storage = LocalFileStorage(self._tmpdir.name)
-        self.repo = CaseRepository(storage=self.storage)
+        self.repo = CaseRepository(storage=self.storage, user_id=SENIOR)
         self.processor = CaseDocumentProcessor(self.repo, embedder=_FakeEmbedder())
         self._cleanup_db()
+        create_people(**{SENIOR: "senior"})
 
     def tearDown(self) -> None:
         self._cleanup_db()
@@ -284,6 +287,7 @@ class TestCaseGraphBuilderDB(unittest.TestCase):
                     cur.execute("DELETE FROM passages WHERE case_id LIKE %s OR doc_id LIKE %s", (like_pat, like_pat))
                     cur.execute("DELETE FROM legal_documents WHERE case_id LIKE %s OR doc_id LIKE %s", (like_pat, like_pat))
                     cur.execute("DELETE FROM cases WHERE case_id LIKE %s", (like_pat,))
+        remove_people(TEST_PREFIX)
 
     def _build_synthetic_extracted_case(self, suffix: str) -> tuple[str, str, str]:
         cid = f"{TEST_PREFIX}{suffix}"
@@ -391,7 +395,7 @@ class TestCaseGraphBuilderDB(unittest.TestCase):
                 }
             return LLMResponse(content=json.dumps(payload), total_tokens=80, model="mock")
 
-        ext = CaseExtractor(llm_client=_ScriptedLLM(_extract_fn))
+        ext = CaseExtractor(user_id=SENIOR, llm_client=_ScriptedLLM(_extract_fn))
         ext_summary = ext.extract_case(cid)
         self.assertEqual(ext_summary.status, "completed")
         self.assertGreaterEqual(ext_summary.skipped_local_only, 1)
@@ -402,7 +406,7 @@ class TestCaseGraphBuilderDB(unittest.TestCase):
         case_b = f"{TEST_PREFIX}gb"
         self.repo.create_case(CaseCreate(name="Other Case B"), case_id=case_b)
 
-        builder = CaseGraphBuilder()
+        builder = CaseGraphBuilder(user_id=SENIOR)
         summary = builder.build_case_graph(case_a)
         self.assertGreaterEqual(summary.persons, 3)
         self.assertEqual(summary.events, 1, "Both shooting mentions must merge into 1 event")
@@ -426,17 +430,17 @@ class TestCaseGraphBuilderDB(unittest.TestCase):
         self.assertGreaterEqual(summary.claims_by_status.get("disputed", 0), 2)
 
         # Zero local_only canary contamination anywhere in graph
-        graph_a = get_case_graph(case_a)
+        graph_a = get_case_graph(case_a, user_id=SENIOR)
         self.assertNotIn(CANARY_TOKEN, json.dumps(graph_a, default=str))
 
         # Forced RLS isolation: case_B & None see 0 rows across all graph tables
-        graph_b = get_case_graph(case_b)
+        graph_b = get_case_graph(case_b, user_id=SENIOR)
         for k in ("persons", "events", "claims", "evidence_items", "legal_refs", "edges", "comparisons"):
             self.assertEqual(graph_b[k], [])
 
         # Insert an advocate correction (FR-41) and ensure idempotent rebuild preserves it!
         corr_id = f"{TEST_PREFIX}corr_1"
-        with db_session(case_id=case_a) as conn:
+        with db_session(case_id=case_a, user_id=SENIOR) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
@@ -449,7 +453,7 @@ class TestCaseGraphBuilderDB(unittest.TestCase):
         summary2 = builder.build_case_graph(case_a)
         self.assertEqual(summary2.persons, summary.persons)
         self.assertEqual(summary2.edges, summary.edges)
-        with db_session(case_id=case_a) as conn:
+        with db_session(case_id=case_a, user_id=SENIOR) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT correction_id FROM advocate_corrections WHERE case_id = %s", (case_a,))
                 self.assertEqual([r[0] for r in cur.fetchall()], [corr_id])

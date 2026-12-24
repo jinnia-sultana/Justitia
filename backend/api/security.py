@@ -119,6 +119,16 @@ def new_wrapped_case_key(case_id: str) -> bytes:
     return _encrypt("case-key", AESGCM.generate_key(256), case_id)
 
 
+def unwrap_case_key(blob: bytes, case_id: str) -> bytes:
+    """Raises cryptography's InvalidTag for another case's key or another master key."""
+    return AESGCM(_key("case-key")).decrypt(blob[:12], blob[12:], case_id.encode())
+
+
+def master_key_check() -> str:
+    """Tells whether two installations share a master key, without revealing it."""
+    return _key("master-key-check").hex()
+
+
 # --- Authenticator codes ----------------------------------------------------------
 
 

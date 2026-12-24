@@ -8,8 +8,8 @@ Unloads OCR before loading GPU BGE-M3 embedder to stay comfortably within 8 GB V
 Prints metadata-only counts, languages, OCR confidences, and timings (NFR-05).
 
 Usage:
-    python -m backend.cases.run_demo_intake
-    python -m backend.cases.run_demo_intake --keep
+    python -m backend.cases.run_demo_intake --user-id USER_ID
+    python -m backend.cases.run_demo_intake --user-id USER_ID --keep
 """
 
 from __future__ import annotations
@@ -59,6 +59,7 @@ class _DeferredEmbedder:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Live GPU smoke test for Milestone 3.2.")
     parser.add_argument("--keep", action="store_true", help="Keep demo case in Postgres after run.")
+    parser.add_argument("--user-id", required=True, help="An active Senior Advocate, who will own the demo case.")
     parser.add_argument("--case-id", type=str, default="demo_m32_major_sinha", help="Target case_id.")
     args = parser.parse_args()
 
@@ -66,7 +67,7 @@ def main() -> None:
     case_id = args.case_id
     tmpdir = tempfile.TemporaryDirectory() if not args.keep else None
     storage = LocalFileStorage(tmpdir.name) if tmpdir is not None else LocalFileStorage()
-    repo = CaseRepository(storage=storage)
+    repo = CaseRepository(storage=storage, user_id=args.user_id)
 
     try:
         # Clean up any leftover case with the same ID if non-keep run.
@@ -121,7 +122,7 @@ def main() -> None:
                 t0 = time.perf_counter()
                 print(f"[demo] processing {fname} (local_only={local_only})...", flush=True)
                 processed = ocr_proc.process_document(case_id, doc.doc_id)
-                pages = list_document_pages(case_id, doc.doc_id)
+                pages = list_document_pages(case_id, doc.doc_id, user_id=args.user_id)
                 elapsed_doc = round(time.perf_counter() - t0, 2)
                 char_counts = [len(p.effective_text) for p in pages]
                 bn_char_counts = [
@@ -172,12 +173,14 @@ def main() -> None:
             witness_res = retriever.search(
                 "Sinha shooting checkpoint Pradeep seizure list",
                 case_id=case_id,
+                user_id=args.user_id,
                 filters={"source_type": "case_doc"},
                 top_k=5,
             )
             canary_res = retriever.search(
                 CANARY_TOKEN,
                 case_id=case_id,
+                user_id=args.user_id,
                 filters={"source_type": "case_doc"},
                 top_k=10,
             )
@@ -189,6 +192,7 @@ def main() -> None:
             fir_hits = retriever.search(
                 "এজাহার সিনহা গুলি",
                 case_id=case_id,
+                user_id=args.user_id,
                 filters={"source_type": "case_doc"},
                 top_k=5,
             )

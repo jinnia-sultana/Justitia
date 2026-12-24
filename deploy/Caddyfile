@@ -16,6 +16,11 @@
 		-Server
 	}
 	handle /api/* {
+		# Only document uploads are large. The API applies MAX_UPLOAD_SIZE_MB to those.
+		@small not path_regexp ^/api/cases/[^/]+/documents$
+		request_body @small {
+			max_size 2MB
+		}
 		reverse_proxy api:8000
 	}
 	handle {

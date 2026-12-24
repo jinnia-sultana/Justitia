@@ -10,17 +10,21 @@ import hashlib
 import json
 import logging
 import uuid
-from typing import Any
+from typing import Any, Sequence
 
+from cryptography.exceptions import InvalidTag
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from backend.api.security import new_wrapped_case_key, unwrap_case_key
 from backend.cases.errors import (
     CaseClosedError,
     CaseConfirmationError,
     CaseNotFoundError,
+    CasePermissionError,
     CaseWorkspaceError,
     DocumentNotFoundError,
+    DocumentStateError,
 )
 from backend.cases.schemas import (
     CaseCreate,
@@ -32,10 +36,17 @@ from backend.cases.schemas import (
     CaseUpdate,
     DocumentStatus,
     DocumentType,
+    PreExtractedPage,
 )
 from backend.cases.validation import validate_upload_file
 from backend.db.connection import db_session
-from backend.storage.base import FileStorage, make_doc_storage_key
+from backend.storage.base import (
+    FileStorage,
+    StorageCorruptError,
+    StorageUnavailableError,
+    make_doc_storage_key,
+)
+from backend.storage.encrypted import EncryptedFileStorage
 from backend.storage.factory import get_file_storage
 
 logger = logging.getLogger("justitia.cases.repository")
@@ -79,10 +90,57 @@ class CaseRepository:
         return user_id if user_id is not None else self._user_id
 
     @property
-    def storage(self) -> FileStorage:
+    def _objects(self) -> FileStorage:
+        """The store itself, for deleting. Contents only ever go through `files()`."""
         if self._storage is None:
             self._storage = get_file_storage()
         return self._storage
+
+    def files(self, user_id: str | None = None) -> FileStorage:
+        """Case files, encrypted with each case's key and opened as this user (NFR-03)."""
+        scoped_uid = self._resolve_user_id(user_id)
+        return EncryptedFileStorage(self._objects, lambda case_id: self._case_key(case_id, scoped_uid))
+
+    @staticmethod
+    def _case_key(case_id: str, user_id: str | None) -> bytes:
+        query = "SELECT dek_wrapped FROM cases WHERE case_id = %s"
+        with db_session(case_id=case_id, user_id=user_id) as conn:
+            row = conn.execute(query, (case_id,)).fetchone()
+            if row is None:
+                raise CaseNotFoundError(f"Case not found: {case_id}")
+            if row[0] is None:  # a case from before keys existed
+                conn.execute("SELECT set_missing_case_key(%s, %s)", (case_id, new_wrapped_case_key(case_id)))
+                row = conn.execute(query, (case_id,)).fetchone()
+        try:
+            return unwrap_case_key(row[0], case_id)
+        except InvalidTag:
+            raise StorageCorruptError(f"The master key does not open the key of case {case_id}") from None
+
+    @staticmethod
+    def _plan_deletion(cur, prefixes: Sequence[str]) -> None:
+        cur.executemany("INSERT INTO storage_deletions (prefix) VALUES (%s)", [(p,) for p in prefixes])
+
+    def _delete_objects(self, prefixes: Sequence[str]) -> int:
+        """Delete now if the store answers; the worker finishes the planned deletion otherwise."""
+        deleted = 0
+        try:
+            for prefix in prefixes:
+                deleted += self._objects.delete_prefix(prefix)
+        except StorageUnavailableError:
+            _log_event("storage_deletion_postponed", prefixes=len(prefixes))
+        return deleted
+
+    def finish_planned_deletions(self) -> int:
+        """Delete what an earlier deletion left behind. Run by the worker."""
+        with db_session() as conn:
+            due = conn.execute(
+                "SELECT id, prefix FROM storage_deletions WHERE delete_after < now() ORDER BY id LIMIT 100"
+            ).fetchall()
+        for deletion_id, prefix in due:
+            self._objects.delete_prefix(prefix)
+            with db_session() as conn:
+                conn.execute("DELETE FROM storage_deletions WHERE id = %s", (deletion_id,))
+        return len(due)
 
     @staticmethod
     def _fetch_case_in_tx(cur, case_id: str) -> dict[str, Any] | None:
@@ -114,6 +172,7 @@ class CaseRepository:
             raise CaseWorkspaceError("case_id must not be empty.")
 
         actor_id = self._resolve_user_id(user_id) or payload.owner_user_id
+        owner_id = payload.owner_user_id or actor_id
         with db_session(case_id=new_case_id, user_id=actor_id) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 cur.execute(
@@ -121,11 +180,13 @@ class CaseRepository:
                     INSERT INTO cases (
                         case_id, name, thana, district, court, case_numbers,
                         incident_date, fir_date, charge_sheet_date, charge_framed_date,
-                        relevant_dates, charged_sections, jurisdiction, owner_user_id
+                        relevant_dates, charged_sections, jurisdiction, owner_user_id,
+                        dek_wrapped
                     ) VALUES (
                         %s, %s, %s, %s, %s, %s,
                         %s, %s, %s, %s,
-                        %s, %s, %s, %s
+                        %s, %s, %s, %s,
+                        %s
                     )
                     RETURNING *
                     """,
@@ -143,11 +204,12 @@ class CaseRepository:
                         Jsonb(payload.relevant_dates),
                         list(payload.charged_sections),
                         payload.jurisdiction,
-                        payload.owner_user_id,
+                        owner_id,
+                        new_wrapped_case_key(new_case_id),
                     ),
                 )
                 row = cur.fetchone()
-                if payload.owner_user_id:
+                if owner_id:
                     cur.execute(
                         """
                         INSERT INTO case_members (case_id, user_id, role, added_by)
@@ -155,9 +217,9 @@ class CaseRepository:
                         ON CONFLICT (case_id, user_id)
                         DO UPDATE SET role = 'senior_advocate'
                         """,
-                        (new_case_id, payload.owner_user_id, payload.owner_user_id),
+                        (new_case_id, owner_id, owner_id),
                     )
-        _log_event("case_created", case_id=new_case_id, has_owner=bool(payload.owner_user_id))
+        _log_event("case_created", case_id=new_case_id, has_owner=bool(owner_id))
         return CaseRecord.model_validate(row)
 
     def get_case(self, case_id: str, *, user_id: str | None = None) -> CaseRecord | None:
@@ -250,44 +312,6 @@ class CaseRepository:
         _log_event("case_reopened", case_id=case_id)
         return CaseRecord.model_validate(row)
 
-    def transfer_case_ownership(
-        self,
-        case_id: str,
-        new_owner_user_id: str,
-        *,
-        acted_by: str | None = None,
-        user_id: str | None = None,
-    ) -> CaseRecord:
-        new_owner = (new_owner_user_id or "").strip()
-        if not new_owner:
-            raise CaseWorkspaceError("new_owner_user_id must not be empty.")
-
-        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
-            with conn.cursor(row_factory=dict_row) as cur:
-                self._require_case_in_tx(cur, case_id)
-                cur.execute(
-                    """
-                    UPDATE cases
-                    SET owner_user_id = %s,
-                        updated_at = now()
-                    WHERE case_id = %s
-                    RETURNING *
-                    """,
-                    (new_owner, case_id),
-                )
-                row = cur.fetchone()
-                cur.execute(
-                    """
-                    INSERT INTO case_members (case_id, user_id, role, added_by)
-                    VALUES (%s, %s, 'senior_advocate', %s)
-                    ON CONFLICT (case_id, user_id)
-                    DO UPDATE SET role = 'senior_advocate'
-                    """,
-                    (case_id, new_owner, acted_by),
-                )
-        _log_event("case_ownership_transferred", case_id=case_id, new_owner_user_id=new_owner)
-        return CaseRecord.model_validate(row)
-
     def delete_case(
         self,
         case_id: str,
@@ -295,7 +319,8 @@ class CaseRepository:
         confirm_name: str,
         user_id: str | None = None,
     ) -> dict[str, Any]:
-        storage_keys: list[str] = []
+        """Remove the case, its data key and everything in it (FR-72)."""
+        files = [f"cases/{case_id}"]
         with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 existing = self._require_case_in_tx(cur, case_id)
@@ -303,18 +328,6 @@ class CaseRepository:
                     raise CaseConfirmationError(
                         "Case deletion confirmation name does not match the case name."
                     )
-
-                cur.execute(
-                    "SELECT storage_key FROM case_documents WHERE case_id = %s",
-                    (case_id,),
-                )
-                storage_keys.extend(r["storage_key"] for r in cur.fetchall() if r["storage_key"])
-
-                cur.execute(
-                    "SELECT page_image_key FROM case_document_pages WHERE case_id = %s AND page_image_key IS NOT NULL",
-                    (case_id,),
-                )
-                storage_keys.extend(r["page_image_key"] for r in cur.fetchall() if r["page_image_key"])
 
                 cur.execute(
                     "DELETE FROM passages WHERE case_id = %s AND library_scope = 'case'",
@@ -330,11 +343,11 @@ class CaseRepository:
 
                 cur.execute("DELETE FROM cases WHERE case_id = %s", (case_id,))
                 deleted_cases = cur.rowcount
+                if deleted_cases == 0:
+                    raise CasePermissionError("Only the case owner can delete the case.")
+                self._plan_deletion(cur, files)
 
-        deleted_objects = self.storage.delete_prefix(f"cases/{case_id}")
-        for key in storage_keys:
-            if self.storage.delete(key):
-                deleted_objects += 1
+        deleted_objects = self._delete_objects(files)
 
         _log_event(
             "case_deleted",
@@ -442,6 +455,7 @@ class CaseRepository:
         uploaded_by: str | None = None,
         doc_id: str | None = None,
         max_bytes: int | None = None,
+        browser_pages: Sequence[PreExtractedPage] | None = None,
         user_id: str | None = None,
     ) -> CaseDocumentRecord:
         canonical_mime, canonical_ext = validate_upload_file(
@@ -463,7 +477,7 @@ class CaseRepository:
         digest = hashlib.sha256(content).hexdigest()
         storage_key = make_doc_storage_key(case_id, new_doc_id, canonical_ext)
 
-        self.storage.put(storage_key, content, content_type=canonical_mime)
+        self.files(scoped_uid).put(storage_key, content, content_type=canonical_mime)
         try:
             with db_session(case_id=case_id, user_id=scoped_uid) as conn:
                 with conn.cursor(row_factory=dict_row) as cur:
@@ -472,10 +486,12 @@ class CaseRepository:
                         """
                         INSERT INTO case_documents (
                             doc_id, case_id, filename, mime_type, file_size_bytes,
-                            sha256, storage_key, doc_type, local_only, status, uploaded_by
+                            sha256, storage_key, doc_type, local_only, status, uploaded_by,
+                            queued_by, browser_pages
                         ) VALUES (
                             %s, %s, %s, %s, %s,
-                            %s, %s, %s, %s, 'queued', %s
+                            %s, %s, %s, %s, 'queued', %s,
+                            %s, %s
                         )
                         RETURNING *
                         """,
@@ -490,13 +506,15 @@ class CaseRepository:
                             doc_type,
                             bool(local_only),
                             uploaded_by,
+                            scoped_uid,
+                            Jsonb([p.model_dump() for p in browser_pages]) if browser_pages else None,
                         ),
                     )
                     row = cur.fetchone()
                     cur.execute("UPDATE cases SET updated_at = now() WHERE case_id = %s", (case_id,))
         except Exception:
             try:
-                self.storage.delete(storage_key)
+                self._objects.delete(storage_key)
             except Exception:
                 pass
             raise
@@ -614,19 +632,39 @@ class CaseRepository:
                     (flag, case_id, doc_id),
                 )
                 if flag:
-                    cur.execute(
-                        "SELECT to_regclass('public.case_passage_extractions') AS tbl"
-                    )
-                    if cur.fetchone()["tbl"] is not None:
-                        cur.execute(
-                            """
-                            DELETE FROM case_passage_extractions
-                            WHERE case_id = %s AND doc_id = %s
-                            """,
-                            (case_id, doc_id),
-                        )
+                    cur.execute("SELECT forget_document_extractions(%s, %s)", (case_id, doc_id))
         _log_event("case_document_local_only_set", case_id=case_id, doc_id=doc_id, local_only=flag)
         return CaseDocumentRecord.model_validate(row)
+
+    def set_document_type(
+        self, case_id: str, doc_id: str, doc_type: DocumentType, *, user_id: str | None = None
+    ) -> None:
+        """Change the type (FR-23). Its citations name the type, so indexed text is indexed again."""
+        scoped_uid = self._resolve_user_id(user_id)
+        with db_session(case_id=case_id, user_id=scoped_uid) as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                self._require_case_in_tx(cur, case_id, require_open=True)
+                cur.execute(
+                    "SELECT doc_type, status FROM case_documents WHERE case_id = %s AND doc_id = %s FOR UPDATE",
+                    (case_id, doc_id),
+                )
+                doc = cur.fetchone()
+                if doc is None:
+                    raise DocumentNotFoundError(f"Document not found: {doc_id}")
+                if doc["doc_type"] == doc_type:
+                    return
+                if doc["status"] == "processing":
+                    raise DocumentStateError("This document is being read. Change its type when that is done.")
+                cur.execute(
+                    "UPDATE case_documents SET doc_type = %s, updated_at = now() WHERE doc_id = %s",
+                    (doc_type, doc_id),
+                )
+                if doc["status"] in ("done", "needs_review"):
+                    cur.execute(
+                        "UPDATE case_documents SET status = 'queued', work = 'index', queued_by = %s, attempts = 0"
+                        " WHERE doc_id = %s",
+                        (scoped_uid, doc_id),
+                    )
 
     def update_document_status(
         self,
@@ -639,8 +677,10 @@ class CaseRepository:
         ocr_avg_confidence: float | None = None,
         has_handwriting: bool | None = None,
         has_low_confidence_pages: bool | None = None,
+        claim_id: str | None = None,
         user_id: str | None = None,
     ) -> CaseDocumentRecord:
+        """Record progress. With `claim_id`, only while that worker still holds the document."""
         assignments = ["status = %s", "error_message = %s", "updated_at = now()"]
         params: list[Any] = [status, error_message]
 
@@ -657,9 +697,11 @@ class CaseRepository:
             assignments.append("has_low_confidence_pages = %s")
             params.append(bool(has_low_confidence_pages))
         if status in ("needs_review", "done", "failed"):
-            assignments.append("processed_at = now()")
+            assignments += ["processed_at = now()", "heartbeat_at = NULL", "claim_id = NULL"]
+        if status in ("needs_review", "done"):
+            assignments.append("browser_pages = NULL")
 
-        params.extend([case_id, doc_id])
+        params.extend([case_id, doc_id, claim_id, claim_id])
 
         with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
@@ -667,7 +709,7 @@ class CaseRepository:
                     f"""
                     UPDATE case_documents
                     SET {', '.join(assignments)}
-                    WHERE case_id = %s AND doc_id = %s
+                    WHERE case_id = %s AND doc_id = %s AND (%s::uuid IS NULL OR claim_id = %s::uuid)
                     RETURNING *
                     """,
                     tuple(params),
@@ -678,6 +720,33 @@ class CaseRepository:
         _log_event("case_document_status_updated", case_id=case_id, doc_id=doc_id, status=status)
         return CaseDocumentRecord.model_validate(row)
 
+    def browser_pages(self, case_id: str, doc_id: str, *, user_id: str | None = None) -> list[PreExtractedPage]:
+        """The text layer that came with the upload and has not been used yet (FR-25)."""
+        with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
+            row = conn.execute(
+                "SELECT browser_pages FROM case_documents WHERE case_id = %s AND doc_id = %s", (case_id, doc_id)
+            ).fetchone()
+        return [PreExtractedPage.model_validate(p) for p in (row and row[0]) or []]
+
+    def retry_document(self, case_id: str, doc_id: str, *, user_id: str | None = None) -> None:
+        """Queue a failed document again (FR-27). It resumes the work that failed."""
+        scoped_uid = self._resolve_user_id(user_id)
+        with db_session(case_id=case_id, user_id=scoped_uid) as conn:
+            with conn.cursor(row_factory=dict_row) as cur:
+                self._require_case_in_tx(cur, case_id, require_open=True)
+                cur.execute(
+                    """
+                    UPDATE case_documents
+                    SET status = 'queued', queued_by = %s, attempts = 0, heartbeat_at = NULL,
+                        claim_id = NULL, error_message = NULL, updated_at = now()
+                    WHERE case_id = %s AND doc_id = %s AND status = 'failed'
+                    """,
+                    (scoped_uid, case_id, doc_id),
+                )
+                if cur.rowcount == 0:
+                    raise DocumentStateError("Only a document that failed can be tried again.")
+        _log_event("case_document_queued", case_id=case_id, doc_id=doc_id, work="retry")
+
     def delete_document(
         self,
         case_id: str,
@@ -685,8 +754,9 @@ class CaseRepository:
         *,
         user_id: str | None = None,
     ) -> bool:
-        storage_key: str | None = None
-        page_keys: list[str] = []
+        """Remove the document and all that came from it, and flag arguments that used it (FR-30)."""
+        from backend.research.argument_map import ArgumentMapService  # it imports this package
+
         with db_session(case_id=case_id, user_id=self._resolve_user_id(user_id)) as conn:
             with conn.cursor(row_factory=dict_row) as cur:
                 self._require_case_in_tx(cur, case_id, require_open=True)
@@ -697,16 +767,10 @@ class CaseRepository:
                 doc_row = cur.fetchone()
                 if doc_row is None:
                     return False
-                storage_key = doc_row["storage_key"]
-
-                cur.execute(
-                    """
-                    SELECT page_image_key FROM case_document_pages
-                    WHERE case_id = %s AND doc_id = %s AND page_image_key IS NOT NULL
-                    """,
-                    (case_id, doc_id),
+                files = [doc_row["storage_key"], f"cases/{case_id}/pages/{doc_id}"]
+                flagged = ArgumentMapService().flag_deleted_document(
+                    cur, case_id, doc_id, user_id=self._resolve_user_id(user_id)
                 )
-                page_keys = [r["page_image_key"] for r in cur.fetchall() if r["page_image_key"]]
 
                 cur.execute(
                     "DELETE FROM passages WHERE case_id = %s AND doc_id = %s AND library_scope = 'case'",
@@ -722,18 +786,18 @@ class CaseRepository:
                     "DELETE FROM case_documents WHERE case_id = %s AND doc_id = %s",
                     (case_id, doc_id),
                 )
+                if cur.rowcount == 0:  # raising also brings the passages back
+                    raise CasePermissionError("Only advocates on the case can delete its documents.")
+                self._plan_deletion(cur, files)
                 cur.execute("UPDATE cases SET updated_at = now() WHERE case_id = %s", (case_id,))
 
-        if storage_key:
-            self.storage.delete(storage_key)
-        for pk in page_keys:
-            self.storage.delete(pk)
-        self.storage.delete_prefix(f"cases/{case_id}/pages/{doc_id}")
+        self._delete_objects(files)
 
         _log_event(
             "case_document_deleted",
             case_id=case_id,
             doc_id=doc_id,
             deleted_passages=deleted_passages,
+            flagged_arguments=flagged,
         )
         return True

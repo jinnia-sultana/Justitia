@@ -27,8 +27,10 @@ from backend.cases import (
 )
 from backend.db.connection import admin_connection, close_pool, db_session
 from backend.storage import LocalFileStorage, make_doc_storage_key, make_page_image_key, validate_storage_key
+from tests.case_fixtures import create_people, remove_people
 
 TEST_PREFIX = "test_m31_"
+SENIOR = f"{TEST_PREFIX}senior"
 REAL_PDF_PATH = Path("data/demo_cases/major_sinha/02_Seizure_Lists_and_GD_Records.pdf")
 CANARY_TEXT = "JUSTITIA-LOCAL-ONLY-CANARY-9481 privileged counsel strategy memo"
 CANARY_TOKEN = "JUSTITIA-LOCAL-ONLY-CANARY-9481"
@@ -120,8 +122,9 @@ class TestCaseWorkspaceDB(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.storage = LocalFileStorage(self._tmpdir.name)
-        self.repo = CaseRepository(storage=self.storage)
+        self.repo = CaseRepository(storage=self.storage, user_id=SENIOR)
         self._cleanup_db()
+        create_people(**{SENIOR: "senior"})
 
     def tearDown(self) -> None:
         self._cleanup_db()
@@ -139,6 +142,7 @@ class TestCaseWorkspaceDB(unittest.TestCase):
                     cur.execute("DELETE FROM passages WHERE case_id LIKE %s OR doc_id LIKE %s", (like_pat, like_pat))
                     cur.execute("DELETE FROM legal_documents WHERE case_id LIKE %s OR doc_id LIKE %s", (like_pat, like_pat))
                     cur.execute("DELETE FROM cases WHERE case_id LIKE %s", (like_pat,))
+        remove_people(TEST_PREFIX)
 
     def _major_sinha_payload(self, owner: str | None = f"{TEST_PREFIX}senior_1") -> CaseCreate:
         return CaseCreate(
@@ -239,10 +243,12 @@ class TestCaseWorkspaceDB(unittest.TestCase):
         doc_a = f"{TEST_PREFIX}doc_A"
         doc_b = f"{TEST_PREFIX}doc_B"
 
-        self.repo.create_case(self._major_sinha_payload(f"{TEST_PREFIX}u_a"), case_id=case_a)
-        self.repo.create_case(CaseCreate(name="Other Case B", owner_user_id=f"{TEST_PREFIX}u_b"), case_id=case_b)
-        self.repo.register_document(case_a, "a.pdf", b"%PDF-1.4 A", doc_type="fir", doc_id=doc_a)
-        self.repo.register_document(case_b, "b.pdf", b"%PDF-1.4 B", doc_type="charge_sheet", doc_id=doc_b)
+        user_a, user_b = f"{TEST_PREFIX}u_a", f"{TEST_PREFIX}u_b"
+        create_people(**{user_a: "senior", user_b: "senior"})
+        self.repo.create_case(self._major_sinha_payload(user_a), case_id=case_a, user_id=user_a)
+        self.repo.create_case(CaseCreate(name="Other Case B"), case_id=case_b, user_id=user_b)
+        self.repo.register_document(case_a, "a.pdf", b"%PDF-1.4 A", doc_type="fir", doc_id=doc_a, user_id=user_a)
+        self.repo.register_document(case_b, "b.pdf", b"%PDF-1.4 B", doc_type="charge_sheet", doc_id=doc_b, user_id=user_b)
 
         with admin_connection(autocommit=False) as conn:
             with conn.transaction():
@@ -257,12 +263,13 @@ class TestCaseWorkspaceDB(unittest.TestCase):
                     )
 
         like_pat = f"{TEST_PREFIX}%"
-        for session_case, expected_cases, expected_docs, expected_members in (
-            (case_a, {case_a}, {doc_a}, {(case_a, f"{TEST_PREFIX}u_a")}),
-            (case_b, {case_b}, {doc_b}, {(case_b, f"{TEST_PREFIX}u_b")}),
-            (None, set(), set(), set()),
+        for session_case, session_user, expected_cases, expected_docs, expected_members in (
+            (case_a, user_a, {case_a}, {doc_a}, {(case_a, user_a)}),
+            (case_b, user_b, {case_b}, {doc_b}, {(case_b, user_b)}),
+            (case_a, None, set(), set(), set()),
+            (None, None, set(), set(), set()),
         ):
-            with db_session(case_id=session_case) as conn:
+            with db_session(case_id=session_case, user_id=session_user) as conn:
                 with conn.cursor() as cur:
                     cur.execute("SELECT case_id FROM cases WHERE case_id LIKE %s", (like_pat,))
                     self.assertEqual({r[0] for r in cur.fetchall()}, expected_cases)
@@ -275,7 +282,7 @@ class TestCaseWorkspaceDB(unittest.TestCase):
 
         # Cross-case INSERT must be rejected by forced RLS WITH CHECK
         with self.assertRaises(psycopg.errors.InsufficientPrivilege):
-            with db_session(case_id=case_a) as conn:
+            with db_session(case_id=case_a, user_id=user_a) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -292,7 +299,10 @@ class TestCaseWorkspaceDB(unittest.TestCase):
         junior = f"{TEST_PREFIX}junior_1"
         clerk = f"{TEST_PREFIX}clerk_1"
         new_owner = f"{TEST_PREFIX}senior_2"
+        admin = f"{TEST_PREFIX}admin"
 
+        create_people(**{owner: "senior", junior: "junior", clerk: "clerk", new_owner: "senior", admin: "admin"})
+        self.repo = CaseRepository(storage=self.storage, user_id=owner)
         created = self.repo.create_case(self._major_sinha_payload(owner), case_id=cid)
         self.assertEqual(created.status, "open")
         self.assertEqual(created.thana, "Teknaf Model Police Station")
@@ -346,14 +356,16 @@ class TestCaseWorkspaceDB(unittest.TestCase):
         with self.assertRaises(CaseClosedError):
             self.repo.delete_document(cid, d1.doc_id)
 
-        # Ownership transfer works and allows removing old owner after reopening
-        transferred = self.repo.transfer_case_ownership(cid, new_owner, acted_by=f"{TEST_PREFIX}admin")
-        self.assertEqual(transferred.owner_user_id, new_owner)
+        # An Admin can transfer even a closed case; the new owner reopens it
+        with db_session(user_id=admin) as conn:
+            conn.execute("SELECT admin_transfer_case(%s, %s, FALSE)", (cid, new_owner))
+        self.repo = CaseRepository(storage=self.storage, user_id=new_owner)
+        self.assertEqual(self.repo.get_case(cid).owner_user_id, new_owner)
 
         reopened = self.repo.reopen_case(cid)
         self.assertEqual(reopened.status, "open")
         self.assertIsNone(reopened.closed_at)
-        self.assertTrue(self.repo.remove_member(cid, owner))
+        self.assertNotIn(owner, {m.user_id for m in self.repo.list_members(cid)})
 
         # Invalid upload leaves zero leaked storage files
         before_files = list(Path(self._tmpdir.name).rglob("*"))
@@ -394,7 +406,7 @@ class TestCaseWorkspaceDB(unittest.TestCase):
         updated_memo = self.repo.set_document_local_only(cid, memo_doc.doc_id, True)
         self.assertTrue(updated_memo.local_only)
 
-        with db_session(case_id=cid) as conn:
+        with db_session(case_id=cid, user_id=SENIOR) as conn:
             with conn.cursor() as cur:
                 cur.execute(
                     "SELECT is_local_only FROM legal_documents WHERE doc_id = %s",
@@ -446,7 +458,7 @@ class TestCaseWorkspaceDB(unittest.TestCase):
         self.assertTrue(self.repo.delete_document(cid, d1.doc_id))
         self.assertFalse(self.storage.exists(d1.storage_key))
         self.assertIsNone(self.repo.get_document(cid, d1.doc_id))
-        with db_session(case_id=cid) as conn:
+        with db_session(case_id=cid, user_id=SENIOR) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT passage_id FROM passages WHERE doc_id = %s", (d1.doc_id,))
                 self.assertEqual(cur.fetchall(), [])

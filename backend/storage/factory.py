@@ -15,15 +15,14 @@ load_dotenv()
 def get_file_storage(backend: str | None = None) -> FileStorage:
     """Instantiate the configured FileStorage implementation.
 
-    Reads `STORAGE_BACKEND` (default: `local`). Swapping to Garage later requires
-    adding the S3-compatible GarageFileStorage adapter and setting `STORAGE_BACKEND=garage`.
+    Reads `STORAGE_BACKEND` (default: `local`). Docker Compose sets it to `garage`.
+    Case files must go through `CaseRepository.files()`, which encrypts them first.
     """
     selected = (backend if backend is not None else os.getenv("STORAGE_BACKEND", "local")).strip().lower()
     if selected == "local":
         return LocalFileStorage()
     if selected == "garage":
-        raise NotImplementedError(
-            "Garage storage backend is not yet integrated. "
-            "Set STORAGE_BACKEND=local until GarageFileStorage is added."
-        )
+        from backend.storage.garage import GarageFileStorage
+
+        return GarageFileStorage()
     raise ValueError(f"Unsupported STORAGE_BACKEND: {selected!r} (expected 'local' or 'garage').")

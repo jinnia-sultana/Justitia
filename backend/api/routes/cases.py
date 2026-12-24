@@ -1,4 +1,4 @@
-"""Cases as their members see them. Uploading and reading documents belongs to case intake."""
+"""Cases as their members see them. Their documents are in documents.py."""
 
 from __future__ import annotations
 
@@ -11,10 +11,11 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
 from backend.api.audit import audit
-from backend.api.errors import ApiError, not_found
+from backend.api.errors import ApiError, case_closed, not_found
 from backend.api.fields import Name, OptionalText
 from backend.api.security import new_wrapped_case_key
 from backend.api.session import CurrentUser, current_user, require_role
+from backend.cases import CaseRepository, get_max_upload_bytes
 from backend.db.connection import db_session
 
 router = APIRouter(prefix="/cases")
@@ -60,7 +61,7 @@ CASE_LIST_SQL = """
 """
 
 
-def _open_case(cur, case_id: str) -> dict:
+def open_case(cur, case_id: str) -> dict:
     """The case and this user's access to it; 404 for a non-member, like a missing case."""
     cur.execute(
         """
@@ -78,15 +79,15 @@ def _open_case(cur, case_id: str) -> dict:
 
 
 def _owned_case(cur, case_id: str) -> dict:
-    case = _open_case(cur, case_id)
+    case = open_case(cur, case_id)
     if case["access"] != "owner":
         raise ApiError(403, "forbidden", "Only the case owner can do this.")
     return case
 
 
-def _refuse_closed(case: dict) -> None:
+def refuse_closed(case: dict) -> None:
     if case["status"] == "closed":
-        raise ApiError(409, "case_closed", "This case is closed. Reopen it to make changes.")
+        raise case_closed()
 
 
 @router.get("")
@@ -112,7 +113,7 @@ def create_case(request: Request, body: NewCase, user: CurrentUser = Depends(req
 @router.get("/{case_id}")
 def view_case(request: Request, case_id: str, user: CurrentUser = Depends(current_user)) -> dict:
     with db_session(user_id=user.id) as conn, conn.cursor(row_factory=dict_row) as cur:
-        case = _open_case(cur, case_id)
+        case = open_case(cur, case_id)
         cur.execute(
             """
             SELECT u.id, u.name, u.role, u.status, m.access
@@ -123,6 +124,7 @@ def view_case(request: Request, case_id: str, user: CurrentUser = Depends(curren
         )
         case["members"] = cur.fetchall()
         audit(cur, request, "case.open", actor_id=user.id, target_type="case", target_id=case_id, case_id=case_id)
+    case["max_upload_mb"] = get_max_upload_bytes() // 1024**2
     return case
 
 
@@ -138,7 +140,7 @@ def change_case(
         case = _owned_case(cur, case_id)
         if changes:
             if status != "open":
-                _refuse_closed(case)
+                refuse_closed(case)
             assignments = ", ".join(f"{name} = %({name})s" for name in changes)
             cur.execute(
                 f"UPDATE cases SET {assignments}, updated_at = now() WHERE case_id = %(case_id)s",
@@ -155,18 +157,18 @@ def change_case(
                   target_type="case", target_id=case_id, case_id=case_id)
 
 
-@router.get("/{case_id}/documents")
-def list_documents(case_id: str, user: CurrentUser = Depends(current_user)) -> list[dict]:
+class DeleteCase(BaseModel):
+    name: str = Field(max_length=300)
+
+
+@router.delete("/{case_id}", status_code=204)
+def delete_case(request: Request, case_id: str, body: DeleteCase, user: CurrentUser = Depends(current_user)) -> None:
+    """Everything in the case goes, with the key that opens its files (FR-72)."""
     with db_session(user_id=user.id) as conn, conn.cursor(row_factory=dict_row) as cur:
-        _open_case(cur, case_id)
-        cur.execute(
-            """
-            SELECT doc_id, filename, doc_type, status, page_count, local_only, created_at
-            FROM case_documents WHERE case_id = %s ORDER BY created_at DESC LIMIT 1000
-            """,
-            (case_id,),
-        )
-        return cur.fetchall()
+        _owned_case(cur, case_id)
+    CaseRepository(user_id=user.id).delete_case(case_id, confirm_name=body.name)
+    with db_session(user_id=user.id) as conn, conn.cursor() as cur:
+        audit(cur, request, "case.delete", actor_id=user.id, target_type="case", target_id=case_id, case_id=case_id)
 
 
 # --- The owner manages Juniors and Clerks (FR-19) ---------------------------------
@@ -189,7 +191,7 @@ def member_candidates(case_id: str, user: CurrentUser = Depends(current_user)) -
 
 
 def _managed_member(cur, case_id: str, member_id: str) -> None:
-    _refuse_closed(_owned_case(cur, case_id))
+    refuse_closed(_owned_case(cur, case_id))
     cur.execute("SELECT role, status FROM users WHERE id = %s", (member_id,))
     member = cur.fetchone()
     if member is None:

@@ -11,12 +11,11 @@ from dotenv import load_dotenv
 from PIL import Image
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, Field
 
-from backend.cases.errors import DocumentNotFoundError
+from backend.cases.errors import DocumentNotFoundError, DocumentStateError, DocumentValidationError
 from backend.cases.ocr import OCRBackend, OCRPageResult, PaddleOCRVLBackend
 from backend.cases.repository import CaseRepository
-from backend.cases.schemas import CaseDocumentPageRecord, PageLanguage
+from backend.cases.schemas import CaseDocumentPageRecord, PageLanguage, PreExtractedPage
 from backend.db.connection import db_session
 from backend.rag.chunking.normalize import detect_language, is_bijoy_ansi
 from backend.storage.base import make_page_image_key
@@ -26,15 +25,6 @@ load_dotenv()
 DEFAULT_RENDER_DPI = int(os.getenv("OCR_RENDER_DPI", "200"))
 DEFAULT_TEXT_LAYER_MIN_CHARS = int(os.getenv("TEXT_LAYER_MIN_CHARS", "40"))
 DEFAULT_CONFIDENCE_THRESHOLD = float(os.getenv("OCR_CONFIDENCE_THRESHOLD", "0.75"))
-
-
-class PreExtractedPage(BaseModel):
-    """Browser-extracted page payload from pdf.js (FR-25)."""
-
-    page_number: int = Field(ge=1)
-    text: str = ""
-    word_boxes: list[dict[str, Any]] = Field(default_factory=list)
-    needs_ocr: bool = False
 
 
 def _non_ws_len(text: str) -> int:
@@ -89,10 +79,19 @@ def _persist_pages(
     doc_id: str,
     page_rows: Sequence[dict[str, Any]],
     *,
+    claim_id: str | None = None,
     user_id: str | None = None,
 ) -> list[CaseDocumentPageRecord]:
     with db_session(case_id=case_id, user_id=user_id) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
+            # Reading takes minutes. Do not replace pages if another worker took over since.
+            cur.execute(
+                "SELECT 1 FROM case_documents WHERE case_id = %s AND doc_id = %s "
+                "AND (%s::uuid IS NULL OR claim_id = %s::uuid) FOR UPDATE",
+                (case_id, doc_id, claim_id, claim_id),
+            )
+            if cur.fetchone() is None:
+                raise DocumentNotFoundError(f"Document not found: {doc_id}")
             cur.execute(
                 "DELETE FROM case_document_pages WHERE case_id = %s AND doc_id = %s",
                 (case_id, doc_id),
@@ -139,9 +138,10 @@ def _run_ocr_and_store_page_image(
     png_bytes: bytes,
     ocr_backend: OCRBackend,
     threshold: float,
+    user_id: str | None,
 ) -> dict[str, Any]:
     image_key = make_page_image_key(case_id, doc_id, page_number)
-    repo.storage.put(image_key, png_bytes, content_type="image/png")
+    repo.files(user_id).put(image_key, png_bytes, content_type="image/png")
 
     result: OCRPageResult = ocr_backend.ocr_page(image, page_number=page_number)
     needs_review = bool(result.is_handwritten) or (float(result.confidence) < threshold)
@@ -168,6 +168,7 @@ def extract_document_pages(
     confidence_threshold: float | None = None,
     render_dpi: int | None = None,
     min_text_chars: int | None = None,
+    claim_id: str | None = None,
     user_id: str | None = None,
 ) -> list[CaseDocumentPageRecord]:
     """Extract page text via pdf.js/PyMuPDF text layer, routing scanned/Bijoy pages to OCR."""
@@ -176,7 +177,7 @@ def extract_document_pages(
     if doc is None:
         raise DocumentNotFoundError(f"Document not found: {doc_id}")
 
-    raw_bytes = repo.storage.get(doc.storage_key)
+    raw_bytes = repo.files(scoped_uid).get(doc.storage_key)
     threshold = (
         float(confidence_threshold)
         if confidence_threshold is not None
@@ -210,6 +211,8 @@ def extract_document_pages(
     if doc.mime_type == "application/pdf":
         pdf = pymupdf.open(stream=raw_bytes, filetype="pdf")
         try:
+            if pdf.needs_pass:
+                raise DocumentValidationError("This PDF needs a password. Upload a copy without one.")
             for idx in range(len(pdf)):
                 page_num = idx + 1
                 pdf_page = pdf[idx]
@@ -231,7 +234,7 @@ def extract_document_pages(
                             "is_handwritten": False,
                             "needs_review": False,
                             "language": _normalize_language(pre.text),
-                            "word_boxes": list(pre.word_boxes),
+                            "word_boxes": [w.model_dump() for w in pre.word_boxes],
                             "page_image_key": None,
                         }
                     )
@@ -245,7 +248,7 @@ def extract_document_pages(
                             {
                                 "page_number": page_num,
                                 "source_mode": "text_layer",
-                                "raw_text": extracted,
+                                "raw_text": extracted.replace("\x00", ""),
                                 "ocr_confidence": None,
                                 "is_handwritten": False,
                                 "needs_review": False,
@@ -268,6 +271,7 @@ def extract_document_pages(
                         png_bytes=png_bytes,
                         ocr_backend=_get_ocr(),
                         threshold=threshold,
+                        user_id=scoped_uid,
                     )
                 )
         finally:
@@ -286,10 +290,11 @@ def extract_document_pages(
                 png_bytes=png_bytes,
                 ocr_backend=_get_ocr(),
                 threshold=threshold,
+                user_id=scoped_uid,
             )
         )
 
-    return _persist_pages(case_id, doc_id, page_rows, user_id=scoped_uid)
+    return _persist_pages(case_id, doc_id, page_rows, claim_id=claim_id, user_id=scoped_uid)
 
 
 def list_document_pages(
@@ -324,12 +329,25 @@ def save_page_correction(
     clear_review_flag: bool = True,
     user_id: str | None = None,
 ) -> CaseDocumentPageRecord:
-    """Persist human OCR correction without overwriting original `raw_text` (FR-28)."""
+    """Save a person's correction next to the original `raw_text` and queue re-indexing (FR-28)."""
     new_lang = _normalize_language(corrected_text)
     scoped_uid = user_id if user_id is not None else getattr(repo, "_user_id", None)
     with db_session(case_id=case_id, user_id=scoped_uid) as conn:
         with conn.cursor(row_factory=dict_row) as cur:
             repo._require_case_in_tx(cur, case_id, require_open=True)
+            # Reading the file again replaces its pages, so a correction has to wait for that.
+            cur.execute(
+                """
+                UPDATE case_documents
+                SET status = 'queued', work = 'index', queued_by = %s, attempts = 0,
+                    heartbeat_at = NULL, claim_id = NULL, error_message = NULL, updated_at = now()
+                WHERE case_id = %s AND doc_id = %s
+                  AND (work = 'index' OR status IN ('done', 'needs_review'))
+                """,
+                (scoped_uid, case_id, doc_id),
+            )
+            if cur.rowcount == 0:
+                raise DocumentStateError("This document is still being read. Correct it afterwards.")
             cur.execute(
                 """
                 UPDATE case_document_pages

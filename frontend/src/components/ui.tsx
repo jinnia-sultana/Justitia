@@ -2,6 +2,7 @@
 
 import { type FormEvent, type InputHTMLAttributes, type ReactNode, useId, useRef, useState } from "react";
 import { ApiError } from "@/lib/api";
+import { words } from "@/lib/labels";
 
 /** Runs one submit at a time and puts the server's message on the field it is about. */
 export function useSubmit() {
@@ -113,6 +114,12 @@ export function ConfirmButton({ children, question, onConfirm }: { children: str
 
 export function Tag({ children, tone = "plain" }: { children: ReactNode; tone?: "plain" | "good" | "warn" | "bad" }) {
   return <span className={`tag ${tone}`}>{children}</span>;
+}
+
+const DOCUMENT_TONE = { queued: "plain", processing: "plain", needs_review: "warn", done: "good", failed: "bad" } as const;
+
+export function DocumentStatus({ status }: { status: keyof typeof DOCUMENT_TONE }) {
+  return <Tag tone={DOCUMENT_TONE[status]}>{words(status)}</Tag>;
 }
 
 export function Empty({ children }: { children: ReactNode }) {

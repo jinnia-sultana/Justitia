@@ -101,3 +101,11 @@ class LocalFileStorage:
             pass
         self._prune_empty_parents(target.parent)
         return removed
+
+    def list_keys(self, prefix: str) -> list[str]:
+        root = self._resolve_key(prefix.rstrip("/"))
+        return sorted(
+            path.relative_to(self.root_dir).as_posix()
+            for path in root.rglob("*")
+            if path.is_file() and not path.name.startswith(".tmp_")
+        )

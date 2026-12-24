@@ -165,8 +165,13 @@ def _installation(cur) -> dict:
         "(SELECT count(*) FROM legal_documents WHERE library_scope = 'shared_base') AS judgments, "
         "(SELECT max(retrieved_at) FROM provision_versions) AS updated_at",
     )[0]
-    # Backups are not built yet (FR-75), so the panel says so instead of offering a button.
-    return {"library": library, "backup": {"available": False}}
+    newest = _rows(cur, "SELECT status, error, created_at FROM backup_runs ORDER BY id DESC LIMIT 1")
+    finished = _rows(
+        cur,
+        "SELECT finished_at, file_name, size_bytes FROM backup_runs WHERE status = 'finished' ORDER BY id DESC LIMIT 1",
+    )
+    backup = {"newest": next(iter(newest), None), "last_finished": next(iter(finished), None)}
+    return {"library": library, "backup": backup}
 
 
 @router.get("/dashboard")

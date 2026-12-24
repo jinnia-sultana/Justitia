@@ -30,8 +30,10 @@ from backend.cases import (
 from backend.db.connection import admin_connection, close_pool, db_session
 from backend.rag.grounding.rag_qa import LLMResponse
 from backend.storage import LocalFileStorage
+from tests.case_fixtures import create_people, remove_people
 
 TEST_PREFIX = "test_m33_"
+SENIOR = f"{TEST_PREFIX}senior"
 DEMO_DIR = Path("data/demo_cases/major_sinha")
 SEIZURE_PDF = DEMO_DIR / "02_Seizure_Lists_and_GD_Records.pdf"
 MEMO_PDF = DEMO_DIR / "08_Counsel_Strategy_Memo_LOCAL_ONLY.pdf"
@@ -194,10 +196,11 @@ class TestCaseExtractionDB(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.storage = LocalFileStorage(self._tmpdir.name)
-        self.repo = CaseRepository(storage=self.storage)
+        self.repo = CaseRepository(storage=self.storage, user_id=SENIOR)
         self.embedder = _FakeEmbedder()
         self.processor = CaseDocumentProcessor(self.repo, embedder=self.embedder)
         self._cleanup_db()
+        create_people(**{SENIOR: "senior"})
 
     def tearDown(self) -> None:
         self._cleanup_db()
@@ -215,6 +218,7 @@ class TestCaseExtractionDB(unittest.TestCase):
                     cur.execute("DELETE FROM passages WHERE case_id LIKE %s OR doc_id LIKE %s", (like_pat, like_pat))
                     cur.execute("DELETE FROM legal_documents WHERE case_id LIKE %s OR doc_id LIKE %s", (like_pat, like_pat))
                     cur.execute("DELETE FROM cases WHERE case_id LIKE %s", (like_pat,))
+        remove_people(TEST_PREFIX)
 
     def _make_case_with_seizure(self, suffix: str, *, include_memo: bool = False) -> tuple[str, str, str | None]:
         cid = f"{TEST_PREFIX}{suffix}"
@@ -333,7 +337,7 @@ class TestCaseExtractionDB(unittest.TestCase):
         t_logger.setLevel(logging.INFO)
         t_logger.addHandler(log_handler)
         try:
-            extractor = CaseExtractor(llm_client=client)
+            extractor = CaseExtractor(user_id=SENIOR, llm_client=client)
             summary = extractor.extract_case(case_a)
         finally:
             t_logger.removeHandler(log_handler)
@@ -347,7 +351,7 @@ class TestCaseExtractionDB(unittest.TestCase):
         # Zero canary leak in LLM prompts or FR-71 snapshots (FR-29)
         for p in client.prompts:
             self.assertNotIn(CANARY_TOKEN, p)
-        snaps = list_extraction_snapshots(case_a)
+        snaps = list_extraction_snapshots(case_a, user_id=SENIOR)
         self.assertEqual(len(snaps), summary.completed_passages)
         for s in snaps:
             self.assertNotIn(CANARY_TOKEN, json.dumps(s["context_snapshot"]))
@@ -360,11 +364,11 @@ class TestCaseExtractionDB(unittest.TestCase):
             self.assertNotIn("Neutral extracted record statement", rec)
 
         # RLS isolation across case_A, case_B, None
-        self.assertGreater(len(list_case_extractions(case_a)), 0)
-        self.assertEqual(list_case_extractions(case_b), [])
-        self.assertEqual(list_case_extractions(f"{TEST_PREFIX}none"), [])
+        self.assertGreater(len(list_case_extractions(case_a, user_id=SENIOR)), 0)
+        self.assertEqual(list_case_extractions(case_b, user_id=SENIOR), [])
+        self.assertEqual(list_case_extractions(f"{TEST_PREFIX}none", user_id=SENIOR), [])
         with self.assertRaises(psycopg.errors.InsufficientPrivilege):
-            with db_session(case_id=case_b) as conn:
+            with db_session(case_id=case_b, user_id=SENIOR) as conn:
                 with conn.cursor() as cur:
                     cur.execute(
                         """
@@ -376,7 +380,7 @@ class TestCaseExtractionDB(unittest.TestCase):
 
         # Toggling local_only=True post-extraction wipes stale extractions for that doc
         self.repo.set_document_local_only(case_a, seiz_a, True)
-        self.assertEqual(list_case_extractions(case_a, doc_id=seiz_a), [])
+        self.assertEqual(list_case_extractions(case_a, doc_id=seiz_a, user_id=SENIOR), [])
 
     def test_retry_resume_step_limit_and_delete_cascade(self) -> None:
         cid, seiz_id, _ = self._make_case_with_seizure("resume")
@@ -398,7 +402,7 @@ class TestCaseExtractionDB(unittest.TestCase):
                 return LLMResponse(content="{bad json", total_tokens=15, model="mock")
             return self._valid_response(pid, quote, tokens=100)
 
-        ext1 = CaseExtractor(llm_client=_ScriptedLLMClient(handler_run1))
+        ext1 = CaseExtractor(user_id=SENIOR, llm_client=_ScriptedLLMClient(handler_run1))
         s1 = ext1.extract_case(cid, resume=True)
         self.assertEqual(s1.status, "partial")
         self.assertEqual(s1.stop_reason, "partial_failures")
@@ -411,7 +415,7 @@ class TestCaseExtractionDB(unittest.TestCase):
                 p[p.index("<text>\n") + len("<text>\n") : p.index("<text>\n") + len("<text>\n") + 25].strip().splitlines()[0],
             )
         )
-        ext2 = CaseExtractor(llm_client=client2)
+        ext2 = CaseExtractor(user_id=SENIOR, llm_client=client2)
         s2 = ext2.extract_case(cid, resume=True)
         self.assertEqual(s2.status, "completed")
         self.assertEqual(s2.resumed_passages, s1.completed_passages)
@@ -425,7 +429,7 @@ class TestCaseExtractionDB(unittest.TestCase):
                 p[p.index("<text>\n") + len("<text>\n") : p.index("<text>\n") + len("<text>\n") + 25].strip().splitlines()[0],
             )
         )
-        ext3 = CaseExtractor(llm_client=client3, max_passages_per_run=1)
+        ext3 = CaseExtractor(user_id=SENIOR, llm_client=client3, max_passages_per_run=1)
         s3 = ext3.extract_case(cid, resume=False, force=True)
         self.assertEqual(s3.status, "partial")
         self.assertEqual(s3.stop_reason, "step_limit")
@@ -433,7 +437,7 @@ class TestCaseExtractionDB(unittest.TestCase):
 
         # Deleting document cascades to case_passage_extractions (FR-30)
         self.assertTrue(self.repo.delete_document(cid, seiz_id))
-        self.assertEqual(list_case_extractions(cid), [])
+        self.assertEqual(list_case_extractions(cid, user_id=SENIOR), [])
 
 
 if __name__ == "__main__":

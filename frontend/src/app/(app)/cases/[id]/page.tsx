@@ -3,8 +3,10 @@
 import { useParams } from "next/navigation";
 import { useState } from "react";
 import { CASE_DATES, caseBody, type CaseDetails, CaseFields } from "@/components/CaseFields";
+import { DeleteCase } from "@/components/DeleteCase";
+import { Documents } from "@/components/Documents";
 import { LoadError, PageTitle } from "@/components/Shell";
-import { Alert, ConfirmButton, Empty, Tag, useSubmit } from "@/components/ui";
+import { Alert, ConfirmButton, Tag, useSubmit } from "@/components/ui";
 import { api, useLoad } from "@/lib/api";
 import { ACCESS, day, ROLE, words } from "@/lib/labels";
 import type { Role } from "@/lib/types";
@@ -13,25 +15,13 @@ interface Case extends CaseDetails {
   case_id: string;
   status: "open" | "closed";
   access: string;
+  max_upload_mb: number;
   members: { id: string; name: string; role: Role; status: string; access: string }[];
 }
-interface CaseDocument {
-  doc_id: string;
-  filename: string;
-  doc_type: string;
-  status: string;
-  page_count: number;
-  local_only: boolean;
-  created_at: string;
-}
-
-const TONE = { done: "good", failed: "bad", needs_review: "warn" } as const;
-
 export default function CasePage() {
   const { id } = useParams<{ id: string }>();
   const path = `/cases/${id}`;
   const { data, error, reload } = useLoad<Case>(path);
-  const documents = useLoad<CaseDocument[]>(`${path}/documents`);
   const [editing, setEditing] = useState(false);
   const { busy, run, form, onSubmit, fieldError, formError } = useSubmit();
   const owner = data?.access === "owner";
@@ -119,28 +109,9 @@ export default function CasePage() {
         ) : <p className="muted">Every Junior advocate and Clerk is already on this case.</p>)}
       </section>
 
-      <section>
-        <h2>Documents</h2>
-        <LoadError message={documents.error?.message} />
-        {documents.data && (documents.data.length ? (
-          <div className="scroll" tabIndex={0} role="region" aria-label="Documents table">
-            <table>
-              <thead><tr><th>File</th><th>Type</th><th>Status</th><th>Pages</th><th>Added</th></tr></thead>
-              <tbody>
-                {documents.data.map((d) => (
-                  <tr key={d.doc_id}>
-                    <th scope="row">{d.filename}{d.local_only && <small>Local only</small>}</th>
-                    <td>{words(d.doc_type)}</td>
-                    <td><Tag tone={TONE[d.status as keyof typeof TONE] ?? "plain"}>{words(d.status)}</Tag></td>
-                    <td>{d.page_count || ""}</td>
-                    <td>{day(d.created_at)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        ) : <Empty>No documents yet.</Empty>)}
-      </section>
+      <Documents casePath={path} open={data.status === "open"} maxMb={data.max_upload_mb} />
+
+      {owner && <DeleteCase path={path} name={data.name} />}
     </>
   );
 }

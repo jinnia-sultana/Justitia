@@ -25,3 +25,11 @@ class DocumentNotFoundError(CaseWorkspaceError):
 
 class DocumentValidationError(CaseWorkspaceError):
     """Raised when an uploaded file fails type, magic-byte, or size validation (FR-24)."""
+
+
+class CasePermissionError(CaseWorkspaceError):
+    """Raised when the database refuses an action this member's role does not allow (FR-11)."""
+
+
+class DocumentStateError(CaseWorkspaceError):
+    """Raised when a document's processing status does not allow the action."""

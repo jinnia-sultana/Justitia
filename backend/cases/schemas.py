@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator
 
 CaseStatus = Literal["open", "closed"]
 CaseMemberRole = Literal["senior_advocate", "junior_advocate", "clerk"]
@@ -27,6 +27,7 @@ DocumentType = Literal[
 DocumentStatus = Literal["queued", "processing", "needs_review", "done", "failed"]
 PageSourceMode = Literal["text_layer", "ocr", "manual"]
 PageLanguage = Literal["en", "bn", "mixed"]
+Fraction = Annotated[float, Field(ge=0, le=1)]
 
 
 class CaseCreate(BaseModel):
@@ -176,3 +177,25 @@ class CaseDocumentPageRecord(BaseModel):
     page_image_key: str | None = None
     corrected_by: str | None = None
     corrected_at: datetime | None = None
+
+
+def _without_nul(text: str) -> str:
+    return text.replace("\x00", "")  # Postgres cannot store it
+
+
+class BrowserWord(BaseModel):
+    """A word and its place on the page: left, top, right, bottom as fractions of the page."""
+
+    text: Annotated[str, AfterValidator(_without_nul), Field(max_length=1000)]
+    bbox: tuple[Fraction, Fraction, Fraction, Fraction]
+    polygon: None = None
+    confidence: None = None
+
+
+class PreExtractedPage(BaseModel):
+    """Browser-extracted page payload from pdf.js (FR-25)."""
+
+    page_number: int = Field(ge=1)
+    text: Annotated[str, AfterValidator(_without_nul), Field(max_length=1_000_000)] = ""
+    word_boxes: list[BrowserWord] = Field(default_factory=list, max_length=20_000)
+    needs_ocr: bool = False

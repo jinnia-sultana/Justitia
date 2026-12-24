@@ -94,6 +94,17 @@ export interface AuditEntry {
   result: string;
 }
 
+export interface CaseDocument {
+  doc_id: string;
+  filename: string;
+  doc_type: string;
+  status: "queued" | "processing" | "needs_review" | "done" | "failed";
+  problem: string | null;
+  page_count: number;
+  local_only: boolean;
+  created_at: string;
+}
+
 interface DocumentRow {
   doc_id: string;
   filename: string;
@@ -125,6 +136,9 @@ export interface Panels {
   usage?: UsageTotals;
   installation?: {
     library: { provisions: number; judgments: number; updated_at: string | null };
-    backup: { available: boolean };
+    backup: {
+      newest: { status: "queued" | "running" | "finished" | "failed"; error: string | null; created_at: string } | null;
+      last_finished: { finished_at: string; file_name: string; size_bytes: number } | null;
+    };
   };
 }
