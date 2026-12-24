@@ -5,6 +5,14 @@ from __future__ import annotations
 from typing import Protocol, runtime_checkable
 
 
+class StorageUnavailableError(Exception):
+    """The object store could not be reached or refused the request. Trying again may work."""
+
+
+class StorageCorruptError(Exception):
+    """A stored file is not what was written, or was written under another case's key."""
+
+
 def validate_storage_key(key: str) -> str:
     """Validate and normalize a relative POSIX-style object storage key."""
     if not isinstance(key, str):
@@ -57,7 +65,10 @@ def make_page_image_key(case_id: str, doc_id: str, page_number: int) -> str:
 
 @runtime_checkable
 class FileStorage(Protocol):
-    """Minimal object storage contract (implemented locally now, swappable with Garage)."""
+    """Minimal object storage contract, implemented by the local folder and by Garage.
+
+    `delete_prefix("a/b")` removes the object `a/b` and everything under `a/b/`.
+    """
 
     def put(self, key: str, data: bytes, *, content_type: str | None = None) -> str: ...
 
@@ -68,3 +79,5 @@ class FileStorage(Protocol):
     def exists(self, key: str) -> bool: ...
 
     def delete_prefix(self, prefix: str) -> int: ...
+
+    def list_keys(self, prefix: str) -> list[str]: ...
